@@ -1,7 +1,5 @@
 # Prefix · 词缀
 
-使用 `ModPrefix` 时，请安装配套的 TEFKernel。内核负责按物品类别筛选词缀。
-
 继承 `ModPrefix`，用 `Category` 指定可用的词缀池。下面的词缀为近战武器增加 20% 伤害。
 
 ```csharp
