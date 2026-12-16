@@ -1,0 +1,10 @@
+bin/
+obj/
+build/
+dist/
+
+#请不要提交测试性文件
+examples
+tests
+example
+test

@@ -1,0 +1,28 @@
+# 安装环境
+
+- 开发电脑安装 [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)，用 `dotnet --list-sdks` 确认已安装 11.x。
+- 使用 Android arm64 设备，通过 TEFManager 安装并启用 TEFKernel 和 CSharpLoader。
+
+创建 Mod 类库：
+
+```bash
+dotnet new classlib -n WoodCharm -f net11.0
+```
+
+获取 `TEF.ModLoader.dll`。从 CSharpLoader 源码构建后，可在 `build/managed/` 找到它。把 DLL 放到 Mod 项目的 `sdk/`，在 `.csproj` 的 `<Project>` 内添加以下内容：
+
+```xml
+<PropertyGroup>
+  <AssemblyName>example.woodcharm</AssemblyName>
+</PropertyGroup>
+<ItemGroup>
+  <Reference Include="TEF.ModLoader">
+    <HintPath>sdk/TEF.ModLoader.dll</HintPath>
+    <Private>false</Private>
+  </Reference>
+</ItemGroup>
+```
+
+`AssemblyName` 使用 Mod ID。运行时由加载器提供 SDK。
+
+下一步：[编写代码](Coding.md)。

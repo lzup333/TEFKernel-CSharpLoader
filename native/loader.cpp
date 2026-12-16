@@ -1,0 +1,1112 @@
+#define TEF_API_IMPL 1
+#include "modloader/modloader_core.h"
+#include "patchlib/field.h"
+#include "patchlib/method.h"
+#include "patchlib/struct/array.h"
+#include "patchlib/struct/string.h"
+#include "terraria/asset.h"
+#include "terraria/content/buff_manager.h"
+#include "terraria/content/item_manager.h"
+#include "terraria/content/npc_manager.h"
+#include "terraria/content/prefix_manager.h"
+#include "terraria/content/projectile_manager.h"
+#include "terraria/content/tile_manager.h"
+#include "terraria/language_manager.h"
+#include "terraria/recipe_manager.h"
+#include "terraria/texture2d.h"
+#include "texture.h"
+
+#include <android/log.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <list>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <unistd.h>
+#include <variant>
+#include <vector>
+
+namespace {
+constexpr char loader_id[] = "lzup333.csharploader";
+
+using load_fn = int (*)(const char *, const char *, const char *);
+using unload_fn = int (*)(const char *);
+using stop_fn = void (*)();
+load_fn managed_load;
+unload_fn managed_unload;
+stop_fn managed_stop;
+std::thread worker;
+std::mutex mutex;
+std::condition_variable changed;
+bool exited;
+
+// 读取进程已映射的应用私有路径，兼容 Android 多用户和进程名后缀。
+std::filesystem::path app_files_directory() {
+    namespace fs = std::filesystem;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        for (const std::string_view prefix : {"/data/data/", "/data/user/"}) {
+            const auto start = line.find(prefix);
+            if (start == std::string::npos)
+                continue;
+            auto package = start + prefix.size();
+            if (prefix == "/data/user/") {
+                const auto separator = line.find('/', package);
+                if (separator == std::string::npos)
+                    continue;
+                package = separator + 1;
+            }
+            const auto end = line.find('/', package);
+            if (end == std::string::npos || end == package)
+                continue;
+            const auto files = fs::path(line.substr(start, end - start)) / "files";
+            if (access(files.c_str(), W_OK | X_OK) == 0)
+                return files;
+        }
+    }
+    return {};
+}
+
+bool stage_runtime(const tefpkg_t *package, const std::filesystem::path &target) {
+    namespace fs = std::filesystem;
+    // 打包工具保留前 12 个槽位。其后的首项是路径表，文件按路径表顺序排列。
+    // 直接从内核已打开的包提取，避免启动时通过跨应用文件代理读取运行时。
+    constexpr uint32_t manifest_index = 12;
+    uint8_t *data = nullptr;
+    uint32_t size = 0;
+    if (!package || !tefpkg_extract_entry_to_memory || !tefpkg_extract_entry_to_file ||
+        tefpkg_extract_entry_to_memory(package, manifest_index, &data, &size) != 0 || !data ||
+        !size) {
+        free(data);
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
+                            "Cannot read runtime table in package");
+        return false;
+    }
+    const std::string contents(reinterpret_cast<char *>(data), size);
+    free(data);
+    std::istringstream files(contents);
+    std::string name;
+    uint32_t index = manifest_index + 1;
+    while (std::getline(files, name)) {
+        const fs::path relative(name);
+        if (!name.starts_with("dotnet/") && !name.starts_with("managed/"))
+            return false;
+        for (const auto &part : relative)
+            if (part == "..")
+                return false;
+        std::error_code error;
+        const auto destination = target / relative;
+        fs::create_directories(destination.parent_path(), error);
+        if (error || tefpkg_extract_entry_to_file(package, index, destination.c_str()) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Cannot stage entry %u: %s",
+                                index, destination.c_str());
+            return false;
+        }
+        ++index;
+    }
+    return files.eof() && index > manifest_index + 1;
+}
+
+using content_handle =
+    std::variant<terraria_item_handle_t, terraria_projectile_handle_t, terraria_npc_handle_t,
+                 terraria_buff_handle_t, terraria_tile_handle_t, terraria_prefix_handle_t>;
+
+struct content_entry {
+    std::string owner, name;
+    content_handle handle{};
+    std::string display_name, description;
+    std::string group, drop_item_name;
+    std::vector<int> merge_with, adj_tiles, coordinate_heights;
+    std::vector<unsigned char> png;
+    struct recipe {
+        int stack, station;
+        std::vector<int> materials;
+    };
+    std::vector<recipe> recipes;
+};
+// 内核借用句柄和名称，节点地址必须稳定，注销成功后才释放。
+std::list<content_entry> contents;
+std::recursive_mutex content_mutex;
+enum class content_event_kind : int {
+    use_item,
+    can_use_item,
+    ai,
+    kill,
+    hit_npc,
+    hit_player,
+    tile_collide,
+    buff_update,
+    buff_apply,
+    right_click,
+    can_spawn,
+    set_defaults,
+    prefix_can_roll,
+    prefix_roll_chance,
+    prefix_stats,
+    prefix_value,
+    tile_light,
+    tile_drop
+};
+
+// 与 C# ContentEvent 布局一致，实例和事件只在回调期间借用。
+struct content_event {
+    content_event_kind kind;
+    int first = 0, second = 0, flags = 0;
+    float x = 0, y = 0;
+    void *output = nullptr;
+};
+using content_callback = int (*)(content_entry *, void *, void *, const content_event *);
+content_callback managed_event;
+bool language_registered, recipes_registered;
+
+template <typename Handle> content_entry *find_content(Handle *handle) {
+    for (auto &entry : contents)
+        if (std::get_if<Handle>(&entry.handle) == handle)
+            return &entry;
+    return nullptr;
+}
+
+template <typename Handle> patch_handle_t content_texture(Handle *handle) {
+    std::lock_guard lock(content_mutex);
+    const auto *entry = find_content(handle);
+    if (!entry || entry->png.empty())
+        return nullptr;
+    return create_content_texture(entry->png.data(), static_cast<int>(entry->png.size()),
+                                  std::is_same_v<Handle, terraria_buff_handle_t>);
+}
+
+template <typename Handle>
+int dispatch_content(Handle *handle, void *instance, void *other, const content_event &event,
+                     int fallback = 0) {
+    std::lock_guard lock(content_mutex);
+    if (auto *entry = find_content(handle); entry && managed_event)
+        return managed_event(entry, instance, other, &event);
+    return fallback;
+}
+
+void append_json(std::string &output, const std::string &value) {
+    output += '"';
+    for (const unsigned char byte : value) {
+        if (byte == '"' || byte == '\\')
+            output += '\\';
+        if (byte < 32) {
+            char escaped[7];
+            std::snprintf(escaped, sizeof escaped, "\\u%04x", static_cast<unsigned>(byte));
+            output += escaped;
+        } else {
+            output += static_cast<char>(byte);
+        }
+    }
+    output += '"';
+}
+
+const char *content_language(language_culture_t) {
+    // 游戏立即读取返回值，按线程保留 JSON 缓冲，避免切换语言时交叉覆盖。
+    thread_local std::string json;
+    try {
+        std::lock_guard lock(content_mutex);
+        std::map<std::string, std::map<std::string, std::string>> categories;
+        for (const auto &entry : contents) {
+            constexpr const char *names[] = {"item_name", nullptr,     "npc_name",
+                                             "buff_name", "tile_name", "prefix_name"};
+            const auto kind = entry.handle.index();
+            const auto suffix = "_" + std::string(loader_id) + "_" + entry.owner;
+            if (names[kind])
+                categories[names[kind] + suffix][entry.name] = entry.display_name;
+            if (!entry.description.empty() && (kind == 0 || kind == 3))
+                categories[(kind == 0 ? "item_tooltip" : "buff_tooltip") + suffix][entry.name] =
+                    entry.description;
+        }
+        json = "{";
+        for (const auto &[category, entries] : categories) {
+            if (json.size() > 1)
+                json += ',';
+            append_json(json, category);
+            json += ":{";
+            bool first = true;
+            for (const auto &[name, value] : entries) {
+                if (!first)
+                    json += ',';
+                first = false;
+                append_json(json, name);
+                json += ':';
+                append_json(json, value);
+            }
+            json += '}';
+        }
+        json += '}';
+        return json.c_str();
+    } catch (...) {
+        return "{}";
+    }
+}
+
+void content_recipes() {
+    std::lock_guard lock(content_mutex);
+    for (const auto &entry : contents) {
+        const auto *item = std::get_if<terraria_item_handle_t>(&entry.handle);
+        if (!item || item->runtime_id < 0)
+            continue;
+        for (const auto &recipe : entry.recipes) {
+            terraria_recipe_set_result(item->runtime_id, recipe.stack);
+            terraria_recipe_set_material(recipe.materials.data(),
+                                         static_cast<int>(recipe.materials.size() / 2));
+            terraria_recipe_set_station(recipe.station);
+            terraria_recipe_add();
+        }
+    }
+}
+
+int register_recipe(content_entry *entry, int stack, int station, const int *materials, int count) {
+    if (!entry || !materials || count <= 0 || count > 15 || !terraria_recipe_set_result ||
+        !terraria_recipe_set_material || !terraria_recipe_set_station || !terraria_recipe_add ||
+        !terraria_recipe_manager_register_callback || !terraria_recipe_manager_unregister_callback)
+        return 0;
+    try {
+        std::lock_guard lock(content_mutex);
+        entry->recipes.push_back(
+            {stack, station, std::vector<int>(materials, materials + count * 2)});
+        if (!recipes_registered) {
+            terraria_recipe_manager_register_callback(content_recipes);
+            recipes_registered = true;
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+template <typename Handle>
+bool publish(content_entry &item, Handle &handle, bool (*add)(Handle *), bool (*remove)(Handle *)) {
+    handle.parent_modloader_id = loader_id;
+    handle.parent_id = item.owner.c_str();
+    handle.internal_name = item.name.c_str();
+    handle.runtime_id = -1;
+    return add && remove && add(&handle);
+}
+
+// 与 C# TileOptions 和 ContentOptions 布局一致。
+struct tile_options {
+    int flags, shine, dust, sound_type, sound_style;
+    int style, width, height, origin_x, origin_y, coordinate_width, coordinate_padding;
+    int wrap_limit, multiplier, line_skip, draw_y_offset, container_slots;
+    float mine_resist;
+    const char *drop_item_name;
+    const int *merge_with, *adj_tiles, *coordinate_heights;
+    int merge_count, adj_count, height_count;
+};
+
+struct content_options {
+    const char *display_name;
+    const char *description;
+    const unsigned char *png;
+    int png_size, kind, flags, extra, map_color;
+    int drop_item, drop_stack;
+    float light_r, light_g, light_b, spawn_weight;
+    int first, second, third;
+    const char *group;
+    const tile_options *tile;
+};
+
+#include "content_options.inc"
+
+content_entry *register_content(const char *owner, const char *name,
+                                const content_options *options) {
+    const auto &[display_name, description, png, png_size, kind, flags, extra, map_color, drop_item,
+                 drop_stack, light_r, light_g, light_b, spawn_weight, first, second, third, group,
+                 tile] = *options;
+    try {
+        content_entry entry{owner, name};
+        entry.display_name = display_name && *display_name ? display_name : name;
+        entry.description = description ? description : "";
+        entry.group = group ? group : "";
+        if (tile) {
+            entry.drop_item_name = tile->drop_item_name;
+            if (tile->merge_count > 0)
+                entry.merge_with.assign(tile->merge_with, tile->merge_with + tile->merge_count);
+            if (tile->adj_count > 0)
+                entry.adj_tiles.assign(tile->adj_tiles, tile->adj_tiles + tile->adj_count);
+            if (tile->height_count > 0)
+                entry.coordinate_heights.assign(tile->coordinate_heights,
+                                                tile->coordinate_heights + tile->height_count);
+        }
+        if (png && png_size > 0)
+            entry.png.assign(png, png + png_size);
+        std::lock_guard lock(content_mutex);
+        auto &item = contents.emplace_back(std::move(entry));
+        bool registered = false;
+        switch (kind) {
+        case 0: {
+            auto &h = std::get<0>(item.handle);
+            h.has_tooltip = !item.description.empty();
+            h.sacrifice_count = extra;
+            h.anim_frames = second;
+            h.anim_ticks = third;
+            h.item_ops.get_texture = &content_texture;
+            if (flags & 16)
+                h.item_ops.use = [](auto *current, auto player, auto instance) {
+                    dispatch_content(current, player, instance, {content_event_kind::use_item});
+                };
+            if (flags & 32)
+                h.item_ops.can_use = [](auto *current, auto player, auto instance, bool ignore) {
+                    return dispatch_content(current, player, instance,
+                                            {content_event_kind::can_use_item, ignore}, 1) != 0;
+                };
+            h.item_ops.set_defaults = [](auto *current, auto instance) {
+                dispatch_content(current, instance, nullptr, {content_event_kind::set_defaults});
+            };
+            registered = publish(item, h, terraria_item_manager_register_item,
+                                 terraria_item_manager_unregister_item);
+            if (registered && first >= TERRARIA_PREFIX_CAT_MELEE &&
+                first <= TERRARIA_PREFIX_CAT_ACCESSORY && terraria_item_manager_set_prefix_class)
+                terraria_item_manager_set_prefix_class(&h, first);
+            break;
+        }
+        case 1: {
+            auto &h = item.handle.emplace<1>();
+            h.frames = extra;
+            h.no_ai_hook = (flags & 16) == 0;
+            h.ai_after_vanilla = (flags & 32) != 0;
+            h.projectile_ops.get_texture = &content_texture;
+            if (!h.no_ai_hook)
+                h.projectile_ops.ai = [](auto *current, auto instance) {
+                    dispatch_content(current, instance, nullptr, {content_event_kind::ai});
+                };
+            if (flags & 64)
+                h.projectile_ops.on_kill = [](auto *current, auto instance) {
+                    dispatch_content(current, instance, nullptr, {content_event_kind::kill});
+                };
+            if (flags & 128)
+                h.projectile_ops.on_hit_npc = [](auto *current, auto instance, auto npc, int damage,
+                                                 int direction, bool critical) {
+                    dispatch_content(current, instance, npc,
+                                     {content_event_kind::hit_npc, damage, direction, critical});
+                };
+            if (flags & 256)
+                h.projectile_ops.on_hit_player = [](auto *current, auto instance, auto player,
+                                                    int damage, int direction, bool pvp,
+                                                    bool critical) {
+                    dispatch_content(current, instance, player,
+                                     {content_event_kind::hit_player, damage, direction,
+                                      (pvp ? 2 : 0) | (critical ? 1 : 0)});
+                };
+            if (flags & 512)
+                h.projectile_ops.on_tile_collide = [](auto *current, auto instance, float x,
+                                                      float y) {
+                    dispatch_content(current, instance, nullptr,
+                                     {content_event_kind::tile_collide, 0, 0, 0, x, y});
+                };
+            h.projectile_ops.set_defaults = [](auto *current, auto instance) {
+                dispatch_content(current, instance, nullptr, {content_event_kind::set_defaults});
+            };
+            registered = publish(item, h, terraria_projectile_manager_register_projectile,
+                                 terraria_projectile_manager_unregister_projectile);
+            break;
+        }
+        case 2: {
+            auto &h = item.handle.emplace<2>();
+            h.frames = extra;
+            h.ai_after_vanilla = (flags & 32) != 0;
+            h.spawn_weight = spawn_weight;
+            h.spawn_time = static_cast<uint32_t>(first);
+            h.spawn_depth = static_cast<uint32_t>(second);
+            h.spawn_biomes = static_cast<uint32_t>(third);
+            h.auto_facing = (flags & 256) != 0;
+            h.npc_ops.set_defaults = [](auto *current, auto instance) {
+                dispatch_content(current, instance, nullptr, {content_event_kind::set_defaults});
+            };
+            h.npc_ops.get_texture = &content_texture;
+            if (flags & 16)
+                h.npc_ops.ai = [](auto *current, auto instance) {
+                    dispatch_content(current, instance, nullptr, {content_event_kind::ai});
+                };
+            if (flags & 64)
+                h.npc_ops.on_death = [](auto *current, auto instance) {
+                    dispatch_content(current, instance, nullptr, {content_event_kind::kill});
+                };
+            if (flags & 128)
+                h.npc_ops.can_spawn = [](auto *current, auto player) {
+                    return dispatch_content(current, player, nullptr,
+                                            {content_event_kind::can_spawn}) != 0;
+                };
+            registered = publish(item, h, terraria_npc_manager_register_npc,
+                                 terraria_npc_manager_unregister_npc);
+            break;
+        }
+        case 3: {
+            auto &h = item.handle.emplace<3>();
+            h.debuff = (flags & 1) != 0;
+            h.no_time_display = (flags & 2) != 0;
+            h.persist_on_death = (flags & 4) != 0;
+            h.pvp = (flags & 8) != 0;
+            h.light_pet = (flags & 64) != 0;
+            h.vanity_pet = (flags & 128) != 0;
+            h.priority = extra;
+            h.group = item.group.empty() ? nullptr : item.group.c_str();
+            h.has_desc = !item.description.empty();
+            h.buff_ops.get_texture = &content_texture;
+            if (flags & 16)
+                h.buff_ops.update = [](auto *current, auto player, int index) {
+                    dispatch_content(current, player, nullptr,
+                                     {content_event_kind::buff_update, index});
+                };
+            if (flags & 32)
+                h.buff_ops.apply = [](auto *current, auto player, int time, auto source) {
+                    dispatch_content(current, player, source,
+                                     {content_event_kind::buff_apply, time});
+                };
+            registered = publish(item, h, terraria_buff_manager_register_buff,
+                                 terraria_buff_manager_unregister_buff);
+            break;
+        }
+        case 4: {
+            auto &h = item.handle.emplace<4>();
+            configure_tile(item, h, *tile, flags);
+            h.solid = (flags & 1) != 0;
+            h.solid_top = (flags & 2) != 0;
+            h.merge_dirt = (flags & 4) != 0;
+            h.block_light = (flags & 8) != 0;
+            h.min_pick = extra;
+            h.drop_item_id = drop_item;
+            h.drop_stack = drop_stack;
+            h.lighted = (flags & 32) != 0;
+            h.light_r = light_r;
+            h.light_g = light_g;
+            h.light_b = light_b;
+            h.interactable = (flags & 16) != 0;
+            if (h.interactable)
+                h.tile_ops.on_interact = [](auto *current, int x, int y, int player_index) {
+                    return dispatch_content(
+                               current, nullptr, nullptr,
+                               {content_event_kind::right_click, x, y, player_index}) != 0;
+                };
+            h.tile_ops.get_texture = &content_texture;
+            h.has_map_name = map_color >= 0;
+            h.has_map_color = map_color >= 0;
+            if (h.has_map_color) {
+                h.map_r = static_cast<unsigned char>(map_color >> 16);
+                h.map_g = static_cast<unsigned char>(map_color >> 8);
+                h.map_b = static_cast<unsigned char>(map_color);
+            }
+            registered = publish(item, h, terraria_tile_manager_register_tile,
+                                 terraria_tile_manager_unregister_tile);
+            break;
+        }
+        case 5: {
+            auto &h = item.handle.emplace<5>();
+            h.category = static_cast<terraria_prefix_category_t>(extra);
+            configure_prefix(h);
+            if (!terraria_prefix_manager_unregister_prefix) {
+                __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
+                                    "ModPrefix requires a TEFKernel build with prefix handle removal");
+                break;
+            }
+            if (!terraria_prefix_manager_get_prefix || !terraria_prefix_id_get_count)
+                break;
+            const int base = terraria_prefix_id_get_count();
+            const auto pending =
+                std::count_if(contents.begin(), contents.end(), [](const auto &entry) {
+                    return std::holds_alternative<terraria_prefix_handle_t>(entry.handle);
+                });
+            if (base < 0 || base >= 256 || pending > 256 - base ||
+                terraria_prefix_manager_get_prefix(255))
+                break;
+            if (pending > 1 && terraria_prefix_manager_remaining_slots &&
+                terraria_prefix_manager_remaining_slots() <= 0)
+                break;
+            registered = publish(item, h, terraria_prefix_manager_register_prefix,
+                                 terraria_prefix_manager_unregister_prefix);
+            break;
+        }
+        }
+        if (registered) {
+            if (!language_registered && terraria_language_manager_register_callback &&
+                terraria_language_manager_unregister_callback) {
+                terraria_language_manager_register_callback(content_language);
+                language_registered = true;
+            }
+            return &item;
+        }
+        contents.pop_back();
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
+}
+
+void remove_content(const char *owner) {
+    std::lock_guard lock(content_mutex);
+    for (auto it = contents.begin(); it != contents.end();) {
+        if (owner && it->owner != owner) {
+            ++it;
+            continue;
+        }
+        bool removed = false;
+        switch (it->handle.index()) {
+        case 0:
+            removed = terraria_item_manager_unregister_item(&std::get<0>(it->handle));
+            break;
+        case 1:
+            removed = terraria_projectile_manager_unregister_projectile(&std::get<1>(it->handle));
+            break;
+        case 2:
+            removed = terraria_npc_manager_unregister_npc(&std::get<2>(it->handle));
+            break;
+        case 3:
+            removed = terraria_buff_manager_unregister_buff(&std::get<3>(it->handle));
+            if (removed && patchlib_object_unroot) {
+                // 内核为图标建立 GC 根，单项注销后由句柄所有者释放。
+                auto &buff = std::get<3>(it->handle);
+                if (buff.texture_pin)
+                    patchlib_object_unroot(buff.texture_pin);
+            }
+            break;
+        case 4:
+            removed = terraria_tile_manager_unregister_tile(&std::get<4>(it->handle));
+            break;
+        case 5:
+            removed = terraria_prefix_manager_unregister_prefix(&std::get<5>(it->handle));
+            break;
+        }
+        if (removed) {
+            it = contents.erase(it);
+        } else {
+            __android_log_print(ANDROID_LOG_WARN, "CSharpLoader", "Unregister failed: %s/%s",
+                                it->owner.c_str(), it->name.c_str());
+            ++it;
+        }
+    }
+}
+
+using patch_callback = int (*)(void *, void *, int);
+std::atomic<patch_callback> managed_hook;
+std::map<void *, patch_hook_id_t> hooks;
+
+bool dispatch_prefix(void *instance, void **, const patch_method_signature_t *signature, void *) {
+    const auto callback = managed_hook.load();
+    if (!signature || !callback)
+        return false;
+    const bool skip = callback(signature->method, instance, 1) != 0;
+    // 只允许跳过 void 方法，避免把未初始化的结果交给游戏。
+    return skip && signature->return_type == PATCH_VOID;
+}
+
+void dispatch_postfix(void *instance, void **, void *, const patch_method_signature_t *signature) {
+    // 内核提供目标方法；C# 侧负责按 Mod 路由并隔离异常。
+    if (const auto callback = managed_hook.load(); signature && callback)
+        callback(signature->method, instance, 0);
+}
+
+// 只接受大小明确的标量。对象、结构体和引用参数不走这条桥。
+size_t scalar_size(int type) {
+    switch (type) {
+    case PATCH_INT8:
+    case PATCH_UINT8:
+    case PATCH_BOOL:
+        return 1;
+    case PATCH_INT16:
+    case PATCH_UINT16:
+    case PATCH_CHAR:
+        return 2;
+    case PATCH_INT32:
+    case PATCH_UINT32:
+    case PATCH_FLOAT:
+        return 4;
+    case PATCH_INT64:
+    case PATCH_UINT64:
+    case PATCH_DOUBLE:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+// 桥接只传原生句柄和定宽参数。字段操作先检查类型，避免覆盖相邻内存。
+intptr_t patch(int operation, void *handle, void *data, int value) {
+    switch (operation) {
+    case 0:
+        if (!patchlib_type_get_type)
+            return 0;
+        return reinterpret_cast<intptr_t>(patchlib_type_get_type(static_cast<const char *>(handle),
+                                                                 static_cast<const char *>(data)));
+    case 1:
+        return handle && patchlib_type_get_field
+                   ? reinterpret_cast<intptr_t>(
+                         patchlib_type_get_field(handle, static_cast<const char *>(data)))
+                   : 0;
+    case 2:
+        return handle && patchlib_type_get_method_by_param_count
+                   ? reinterpret_cast<intptr_t>(patchlib_type_get_method_by_param_count(
+                         handle, static_cast<const char *>(data), value))
+                   : 0;
+    case 3:
+    case 4: {
+        struct field_access {
+            void *instance;
+            void *value;
+        };
+        const auto &access = *static_cast<field_access *>(data);
+        const size_t size = scalar_size(value);
+        if (!handle || !patchlib_field_get_type || !patchlib_field_get_pointer ||
+            !patchlib_field_is_const || !patchlib_field_is_thread_static ||
+            !patchlib_field_is_instance || !size || patchlib_field_get_type(handle) != value ||
+            patchlib_field_is_const(handle) || patchlib_field_is_thread_static(handle) ||
+            (!access.instance && patchlib_field_is_instance(handle)))
+            return 0;
+        void *field = patchlib_field_get_pointer(handle, access.instance);
+        if (!field)
+            return 0;
+        if (operation == 3)
+            std::memcpy(access.value, field, size);
+        else
+            std::memcpy(field, access.value, size);
+        return 1;
+    }
+    case 5: {
+        std::lock_guard lock(content_mutex);
+        for (auto &entry : contents)
+            if (&entry == handle)
+                return std::visit([](const auto &h) { return h.runtime_id; }, entry.handle);
+        return -1;
+    }
+    case 6:
+        // 无参 void 调用无需跨运行时编组返回值和参数。
+        if (!handle || !patchlib_method_get_param_count || !patchlib_method_get_signature ||
+            !patchlib_method_signature_free || !patchlib_method_invoke_args ||
+            !patchlib_method_is_instance || patchlib_method_get_param_count(handle) != 0 ||
+            (!data && patchlib_method_is_instance(handle)))
+            return 0;
+        {
+            patch_method_signature_t signature{};
+            if (!patchlib_method_get_signature(handle, &signature))
+                return 0;
+            const bool is_void = signature.return_type == PATCH_VOID;
+            patchlib_method_signature_free(&signature);
+            void *empty_args[] = {nullptr};
+            return is_void && patchlib_method_invoke_args(handle, data, nullptr, empty_args);
+        }
+    case 7: {
+        if (!handle || !data || !patchlib_install_prepost_hook || !patchlib_uninstall_hook)
+            return 0;
+        try {
+            auto [it, inserted] = hooks.emplace(handle, PATCH_HOOK_INVALID_ID);
+            if (!inserted)
+                return 1;
+            managed_hook = reinterpret_cast<patch_callback>(data);
+            const auto id =
+                patchlib_install_prepost_hook(handle, dispatch_prefix, dispatch_postfix);
+            if (id == PATCH_HOOK_INVALID_ID) {
+                hooks.erase(it);
+                return 0;
+            }
+            it->second = id;
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+    case 31: {
+        if (!handle || !patchlib_method_get_signature || !patchlib_method_signature_free)
+            return 0;
+        patch_method_signature_t signature{};
+        if (!patchlib_method_get_signature(handle, &signature))
+            return 0;
+        const bool is_void = signature.return_type == PATCH_VOID;
+        patchlib_method_signature_free(&signature);
+        return is_void;
+    }
+    case 8: {
+        const auto it = hooks.find(handle);
+        if (it == hooks.end() || !patchlib_uninstall_hook(it->second))
+            return 0;
+        hooks.erase(it);
+        return 1;
+    }
+    case 9: {
+        struct scalar {
+            uint64_t bits;
+            int32_t type;
+        };
+        struct invocation {
+            void *instance;
+            scalar *arguments;
+            alignas(8) uint64_t result[2];
+            int count;
+            int return_type;
+        };
+        auto &call = *static_cast<invocation *>(data);
+        if (!handle || !patchlib_method_get_signature || !patchlib_method_signature_free ||
+            !patchlib_method_invoke_args || !tefstd_vector_at || !tefstd_vector_size ||
+            call.count < 0 || call.count > 16)
+            return 0;
+        patch_method_signature_t signature{};
+        if (!patchlib_method_get_signature(handle, &signature))
+            return 0;
+
+        // 拒绝不匹配的参数类型。结构体、对象和 ref 参数不走标量桥。
+        bool matches = (call.return_type == PATCH_VOID || call.return_type == PATCH_OBJECT ||
+                        scalar_size(call.return_type)) &&
+                       (!signature.is_instance || call.instance) &&
+                       signature.return_type == call.return_type &&
+                       tefstd_vector_size(&signature.arg_types) == static_cast<size_t>(call.count);
+        void *arguments[16]{};
+        for (int i = 0; matches && i < call.count; ++i) {
+            const auto *type =
+                static_cast<const patch_type_t *>(tefstd_vector_at(&signature.arg_types, i));
+            const int supplied = call.arguments[i].type;
+            matches =
+                (scalar_size(supplied) || supplied == PATCH_OBJECT) && type && *type == supplied;
+            arguments[i] = &call.arguments[i].bits;
+        }
+        patchlib_method_signature_free(&signature);
+        return matches &&
+               patchlib_method_invoke_args(handle, call.instance, call.result, arguments);
+    }
+    case 10:
+    case 11:
+    case 12:
+    case 13:
+    case 34:
+    case 35:
+    case 36: {
+        std::lock_guard lock(content_mutex);
+        for (auto &entry : contents) {
+            if (&entry != handle)
+                continue;
+            if (operation >= 34) {
+                auto *tile = std::get_if<terraria_tile_handle_t>(&entry.handle);
+                if (!tile || tile->runtime_id < 0 || !tile->container)
+                    return 0;
+                auto *args = static_cast<int *>(data);
+                if (operation == 34)
+                    return terraria_tile_container_get_slot &&
+                           terraria_tile_container_get_slot(tile, args[0], args[1], args[2],
+                                                            &args[3], &args[4], &args[5]);
+                if (operation == 35)
+                    return terraria_tile_container_set_slot &&
+                           terraria_tile_container_set_slot(tile, args[0], args[1], args[2],
+                                                            args[3], args[4], args[5]);
+                return terraria_tile_container_clear &&
+                       terraria_tile_container_clear(tile, args[0], args[1]);
+            }
+            if (operation == 13) {
+                auto *npc = std::get_if<terraria_npc_handle_t>(&entry.handle);
+                const auto *position = static_cast<const float *>(data);
+                return npc && npc->runtime_id >= 0 && terraria_npc_manager_spawn
+                           ? terraria_npc_manager_spawn(npc->runtime_id, position[0], position[1])
+                           : -1;
+            }
+            auto *buff = std::get_if<terraria_buff_handle_t>(&entry.handle);
+            auto *arguments = static_cast<void **>(data);
+            if (!buff || buff->runtime_id < 0 || !arguments[0])
+                break;
+            if (operation == 10 && terraria_buff_manager_add_ex && value > 0)
+                return terraria_buff_manager_add_ex(buff, arguments[0], value, arguments[1]);
+            if (operation == 11 && terraria_buff_manager_time)
+                return terraria_buff_manager_time(buff, arguments[0]);
+            if (operation == 12 && terraria_buff_manager_remove)
+                terraria_buff_manager_remove(buff, arguments[0]);
+            break;
+        }
+        return operation == 10 || operation == 13 ? -1 : 0;
+    }
+    case 14: {
+        struct method_lookup {
+            const char *name;
+            const patch_handle_t *parameters;
+        };
+        if (!handle || !data || !patchlib_type_get_method_by_param_types)
+            return 0;
+        const auto &lookup = *static_cast<const method_lookup *>(data);
+        for (int i = 0; i < value; ++i)
+            if (!lookup.parameters[i])
+                return 0;
+        return reinterpret_cast<intptr_t>(
+            patchlib_type_get_method_by_param_types(handle, lookup.name, value, lookup.parameters));
+    }
+    case 15:
+        return handle && patchlib_type_get_inner_type
+                   ? reinterpret_cast<intptr_t>(
+                         patchlib_type_get_inner_type(handle, static_cast<const char *>(data)))
+                   : 0;
+    case 16:
+        return handle && patchlib_type_get_parent
+                   ? reinterpret_cast<intptr_t>(patchlib_type_get_parent(handle))
+                   : 0;
+    case 17:
+        return handle && patchlib_field_get_type_handle
+                   ? reinterpret_cast<intptr_t>(patchlib_field_get_type_handle(handle))
+                   : 0;
+    case 18:
+        return handle && patchlib_type_new_instance
+                   ? reinterpret_cast<intptr_t>(patchlib_type_new_instance(handle))
+                   : 0;
+    case 19:
+        return handle && patchlib_object_root && patchlib_object_unroot
+                   ? reinterpret_cast<intptr_t>(patchlib_object_root(handle))
+                   : 0;
+    case 20:
+        if (handle && patchlib_object_unroot)
+            patchlib_object_unroot(handle);
+        return 0;
+    case 21:
+        if (handle && data && patchlib_field_get_type && patchlib_field_get_pointer &&
+            patchlib_field_is_instance && patchlib_field_get_type(handle) == PATCH_OBJECT &&
+            (!patchlib_field_is_instance(handle) || static_cast<void **>(data)[0])) {
+            auto **access = static_cast<void **>(data);
+            if (const void *field = patchlib_field_get_pointer(handle, access[0])) {
+                std::memcpy(&access[1], field, sizeof(void *));
+                return 1;
+            }
+        }
+        return 0;
+    case 22:
+        return data && patchlib_string_create ? reinterpret_cast<intptr_t>(patchlib_string_create(
+                                                    static_cast<const char *>(data)))
+                                              : 0;
+    case 23:
+        if (handle && patchlib_string_cstr)
+            return reinterpret_cast<intptr_t>(patchlib_string_cstr(handle));
+        return 0;
+    case 24:
+        std::free(data);
+        return 0;
+    case 25:
+        return handle && patchlib_array_length
+                   ? static_cast<intptr_t>(patchlib_array_length(handle))
+                   : -1;
+    case 26:
+    case 27: {
+        struct array_access {
+            void *value;
+            int type;
+        };
+        if (!handle || !data || value < 0 || !patchlib_array_element_size)
+            return 0;
+        const auto &access = *static_cast<const array_access *>(data);
+        const size_t size = patchlib_array_element_size(handle);
+        if (!size || scalar_size(access.type) != size)
+            return 0;
+        if (operation == 26)
+            return patchlib_array_at && patchlib_array_at(handle, value, access.value);
+        return patchlib_array_set && patchlib_array_set(handle, value, access.value);
+    }
+    case 28:
+        return patchlib_get_basic_type ? reinterpret_cast<intptr_t>(patchlib_get_basic_type(
+                                             static_cast<patch_type_t>(value)))
+                                       : 0;
+    case 29:
+        return handle && patchlib_array_create && value >= 0
+                   ? reinterpret_cast<intptr_t>(patchlib_array_create(value, handle))
+                   : 0;
+    case 37: {
+        const auto *position = static_cast<const float *>(data);
+        return handle && position && value > 0 && terraria_npc_manager_drop_item
+                   ? terraria_npc_manager_drop_item(
+                         static_cast<int>(reinterpret_cast<intptr_t>(handle)), position[0],
+                         position[1], value)
+                   : -1;
+    }
+    case 32: {
+        if (!handle || !data || value <= 0 || !patchlib_type_get_mono_type ||
+            !patchlib_type_make_generic_type || !tefstd_vector_init || !tefstd_vector_push_back ||
+            !tefstd_vector_destroy)
+            return 0;
+        tefstd_vector_t arguments{};
+        if (!tefstd_vector_init(&arguments, sizeof(patch_handle_t)))
+            return 0;
+        const auto *classes = static_cast<const patch_handle_t *>(data);
+        bool valid = true;
+        for (int i = 0; i < value && valid; ++i) {
+            const auto type = patchlib_type_get_mono_type(classes[i]);
+            valid = type && tefstd_vector_push_back(&arguments, &type);
+        }
+        const auto result = valid ? patchlib_type_make_generic_type(handle, &arguments) : nullptr;
+        tefstd_vector_destroy(&arguments);
+        return reinterpret_cast<intptr_t>(result);
+    }
+    }
+    return 0;
+}
+
+extern "C" void ready(load_fn load, unload_fn unload, stop_fn stop, content_callback event) {
+    // 托管入口从 CLR 线程发布回调，内核线程等待发布完成后再加载 Mod。
+    std::lock_guard lock(mutex);
+    managed_load = load;
+    managed_unload = unload;
+    managed_stop = stop;
+    managed_event = event;
+    changed.notify_one();
+}
+
+ml_result_t init(ml_entry_t *entry) {
+    if (!entry || !entry->private_dir) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Invalid loader state");
+        return ML_ERROR;
+    }
+    {
+        // 内核在装载和启动阶段各调用一次，第二次沿用已就绪的宿主。
+        std::lock_guard lock(mutex);
+        if (worker.joinable())
+            return managed_load && !exited ? ML_SUCCESS : ML_ERROR;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "CSharpLoader", "Initializing native host");
+    namespace fs = std::filesystem;
+    __android_log_print(ANDROID_LOG_INFO, "CSharpLoader", "Loader private directory: %s",
+                        entry->private_dir);
+    // 外部存储可能禁止加载动态库，先复制到游戏的内部目录。
+    const auto files = app_files_directory();
+    if (files.empty()) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
+                            "Cannot find writable app files directory");
+        return ML_ERROR;
+    }
+    const auto root = files / "tef-csharploader";
+    __android_log_print(ANDROID_LOG_INFO, "CSharpLoader", "Runtime staging directory: %s",
+                        root.c_str());
+    if (!stage_runtime(entry->pkg_handle, root)) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Runtime staging failed: %s",
+                            root.c_str());
+        return ML_ERROR;
+    }
+    const auto app = (root / "managed/TEF.CSharpLoader.dll").string();
+    const auto runtime = (root / "dotnet").string();
+    // 游戏进程没有常规 .NET CLI 环境，显式设置宿主目录和诊断开关。
+    setenv("DOTNET_ROOT", runtime.c_str(), 1);
+    setenv("DOTNET_EnableDiagnostics", "0", 1);
+    setenv("DOTNET_EnableWriteXorExecute", "0", 1);
+    const auto native = runtime + "/shared/Microsoft.NETCore.App/11.0.1/";
+    if (!dlopen((native + "libSystem.Native.so").c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "%s", dlerror());
+        return ML_ERROR;
+    }
+    // Android 链接器可能无法按库名从运行时目录找到这些依赖。
+    for (const char *dependency :
+         {"libSystem.Globalization.Native.so", "libSystem.IO.Compression.Native.so",
+          "libSystem.Security.Cryptography.Native.Android.so"}) {
+        const auto path = native + dependency;
+        if (access(path.c_str(), F_OK) == 0 && !dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL))
+            __android_log_print(ANDROID_LOG_WARN, "CSharpLoader", "Preload %s: %s", dependency,
+                                dlerror());
+    }
+    void *library =
+        dlopen((runtime + "/host/fxr/11.0.1/libhostfxr.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!library) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "%s", dlerror());
+        return ML_ERROR;
+    }
+    struct parameters {
+        size_t size;
+        const char *host_path;
+        const char *dotnet_root;
+    };
+    auto initialize = reinterpret_cast<int (*)(int, const char **, const parameters *, void **)>(
+        dlsym(library, "hostfxr_initialize_for_dotnet_command_line"));
+    auto run = reinterpret_cast<int (*)(void *)>(dlsym(library, "hostfxr_run_app"));
+    auto close = reinterpret_cast<int (*)(void *)>(dlsym(library, "hostfxr_close"));
+    if (!initialize || !run || !close) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Missing hostfxr exports");
+        dlclose(library);
+        return ML_ERROR;
+    }
+    const std::string address = std::to_string(reinterpret_cast<uintptr_t>(&ready));
+    const std::string content_api = std::to_string(reinterpret_cast<uintptr_t>(&register_content));
+    const std::string patch_api = std::to_string(reinterpret_cast<uintptr_t>(&patch));
+    const auto recipe_api = std::to_string(reinterpret_cast<uintptr_t>(&register_recipe));
+    const char *args[] = {app.c_str(), address.c_str(), content_api.c_str(), patch_api.c_str(),
+                          recipe_api.c_str()};
+    const parameters params{sizeof(parameters), nullptr, runtime.c_str()};
+    void *context = nullptr;
+    const int result = initialize(5, args, &params, &context);
+    if (result < 0 || !context) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "hostfxr init 0x%x", result);
+        dlclose(library);
+        return ML_ERROR;
+    }
+    exited = false;
+    // run_app 会阻塞到托管 Main 退出，因此放到独立线程。
+    worker = std::thread([=] {
+        const int code = run(context);
+        close(context);
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "hostfxr exit 0x%x", code);
+        std::lock_guard lock(mutex);
+        exited = true;
+        changed.notify_one();
+    });
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [] { return managed_load || exited; });
+    if (managed_load && !exited)
+        return ML_SUCCESS;
+    lock.unlock();
+    worker.join();
+    return ML_ERROR;
+}
+
+ml_result_t cleanup(ml_entry_t *) {
+    managed_hook = nullptr;
+    if (language_registered) {
+        terraria_language_manager_unregister_callback(content_language);
+        language_registered = false;
+    }
+    if (recipes_registered) {
+        terraria_recipe_manager_unregister_callback(content_recipes);
+        recipes_registered = false;
+    }
+    {
+        std::lock_guard lock(content_mutex);
+        managed_event = nullptr;
+    }
+    remove_content(nullptr);
+    if (managed_stop)
+        managed_stop();
+    if (worker.joinable())
+        worker.join();
+    managed_load = nullptr;
+    managed_unload = nullptr;
+    managed_stop = nullptr;
+    return ML_SUCCESS;
+}
+
+ml_result_t load(mod_manifest_t *mod) {
+    if (!mod || !mod->mod_id || !mod->private_dir)
+        return ML_ERROR_INVALID_PARAM;
+    if (!managed_load)
+        return ML_ERROR;
+    const auto path =
+        (std::filesystem::path(mod->private_dir) / "lib" / (std::string(mod->mod_id) + ".dll"))
+            .string();
+    if (managed_load(mod->mod_id, path.c_str(), mod->private_dir) == 0)
+        return ML_SUCCESS;
+    remove_content(mod->mod_id);
+    return ML_ERROR;
+}
+
+ml_result_t unload(mod_manifest_t *mod) {
+    if (!mod || !mod->mod_id)
+        return ML_ERROR_INVALID_PARAM;
+    const bool unloaded = managed_unload && managed_unload(mod->mod_id) == 0;
+    remove_content(mod->mod_id);
+    return unloaded ? ML_SUCCESS : ML_ERROR;
+}
+
+const ml_info_t *info() {
+    static const ml_info_t value{loader_id, 2, "0.2.0", 1, 0, nullptr};
+    return &value;
+}
+} // namespace
+
+API_EXPORT const ml_ops_t *API_CALL ml_create() {
+    static const ml_ops_t ops{load, unload, nullptr, nullptr, nullptr, init, cleanup, info};
+    return &ops;
+}
