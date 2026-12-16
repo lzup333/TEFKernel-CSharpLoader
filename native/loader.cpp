@@ -969,22 +969,9 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
         return handle && patchlib_array_create && value >= 0
                    ? reinterpret_cast<intptr_t>(patchlib_array_create(value, handle))
                    : 0;
-    case 44: {
-        struct vector2 { float x, y; };
-        if (!data || !patchlib_method_get_pointer)
-            return 0;
-        static const auto main = patchlib_type_get_type("Terraria", "Main");
-        static const auto method =
-            main ? patchlib_type_get_method_by_param_count(main, "get_MouseWorld", 0) : nullptr;
-        if (!method)
-            return 0;
-        const auto getter = reinterpret_cast<vector2 (*)(void *)>(patchlib_method_get_pointer(method));
-        if (!getter)
-            return 0;
-        const auto position = getter(method);
-        std::memcpy(data, &position, sizeof(position));
-        return 1;
-    }
+    case 49:
+        return handle && patchlib_method_get_pointer
+            ? reinterpret_cast<intptr_t>(patchlib_method_get_pointer(handle)) : 0;
     case 43: {
         // PE 的三个联网 AI 槽内联存放在 Projectile.ai。
         if (!handle || !data || !patchlib_field_get_pointer || !patchlib_field_get_size)
@@ -1002,11 +989,19 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
             std::memcpy(data, field, 3 * sizeof(float));
         return 1;
     }
+    case 47:
     case 42: {
         struct vector2 { float x, y; };
         struct rectangle { int x, y, width, height; };
         struct color { uint8_t r, g, b, a; };
-        struct draw_request { vector2 center; float rotation, scale, intensity; int frame, frames; };
+        struct draw_request {
+            vector2 center;
+            float rotation, scale, intensity;
+            int frame, frames;
+            float visible;
+            int from_bottom;
+            int columns, column, flip;
+        };
         if (!data || !patchlib_method_get_pointer || !terraria_asset_get_value ||
             !terraria_texture2d_get_width || !terraria_texture2d_get_height)
             return 0;
@@ -1042,6 +1037,19 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
             return 0;
         const auto camera = screen_position(screen);
         const auto tint = static_cast<uint8_t>(255 * request.intensity);
+        if (operation == 47) {
+            const int visible = static_cast<int>(height * request.visible);
+            if (visible <= 0)
+                return 1;
+            const int top = request.from_bottom ? height - visible : 0;
+            const int slice_width = width / request.columns;
+            draw_sprite(texture, {request.center.x - camera.x, request.center.y - camera.y},
+                        {slice_width * request.column, height * request.frame + top, slice_width, visible},
+                        {tint, tint, tint, tint}, request.rotation,
+                        {slice_width * .5f, static_cast<float>(visible)},
+                        request.scale, request.flip, 0, draw);
+            return 1;
+        }
         // 预乘 Alpha 混合下，零 Alpha 保留背景，RGB 仍可叠加发光。
         draw_sprite(texture, {request.center.x - camera.x, request.center.y - camera.y},
                     {0, height * request.frame, width, height}, {tint, tint, tint, 0},

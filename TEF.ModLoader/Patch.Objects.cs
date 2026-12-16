@@ -4,13 +4,8 @@ namespace Terraria.ModLoader;
 
 public static unsafe partial class Patch
 {
-    public static bool TryGetMouseWorld(out System.Numerics.Vector2 position)
-    {
-        System.Numerics.Vector2 value = default;
-        bool success = Call(44, 0, (nint)(&value)) != 0;
-        position = value;
-        return success;
-    }
+    /// <summary>取得游戏方法的原生入口。调用方须匹配平台 ABI 和隐藏参数。</summary>
+    public static nint GetMethodPointer(nint method) => Call(49, method);
 
     public static System.Numerics.Vector3 GetProjectileAI(nint projectile)
     {
@@ -32,6 +27,24 @@ public static unsafe partial class Patch
         public System.Numerics.Vector2 Center;
         public float Rotation, Scale, Intensity;
         public int Frame, Frames;
+        public float Visible;
+        public int FromBottom;
+        public int Columns, Column, Flip;
+    }
+
+    public static bool DrawProjectileSlice(int textureId, System.Numerics.Vector2 bottom,
+        int frame, int frames, float rotation, float visible, bool fromBottom,
+        int columns = 1, int column = 0, bool flip = false)
+    {
+        if (columns <= 0 || (uint)column >= (uint)columns)
+            return false;
+        var request = new GlowRequest
+        {
+            Center = bottom, Frame = frame, Frames = frames, Rotation = rotation, Scale = 1f,
+            Visible = Math.Clamp(visible, 0f, 1f), FromBottom = fromBottom ? 1 : 0,
+            Intensity = 1f, Columns = columns, Column = column, Flip = flip ? 1 : 0
+        };
+        return Call(47, 0, (nint)(&request), textureId) != 0;
     }
 
     // 仅在游戏的弹幕绘制批次中调用，使用预乘 Alpha 叠加发光。
