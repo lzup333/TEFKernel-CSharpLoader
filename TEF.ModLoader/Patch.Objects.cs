@@ -4,6 +4,14 @@ namespace Terraria.ModLoader;
 
 public static unsafe partial class Patch
 {
+    public static bool TryGetMouseWorld(out System.Numerics.Vector2 position)
+    {
+        System.Numerics.Vector2 value = default;
+        bool success = Call(44, 0, (nint)(&value)) != 0;
+        position = value;
+        return success;
+    }
+
     public static System.Numerics.Vector3 GetProjectileAI(nint projectile)
     {
         System.Numerics.Vector3 value = default;

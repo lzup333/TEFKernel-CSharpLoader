@@ -969,6 +969,22 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
         return handle && patchlib_array_create && value >= 0
                    ? reinterpret_cast<intptr_t>(patchlib_array_create(value, handle))
                    : 0;
+    case 44: {
+        struct vector2 { float x, y; };
+        if (!data || !patchlib_method_get_pointer)
+            return 0;
+        static const auto main = patchlib_type_get_type("Terraria", "Main");
+        static const auto method =
+            main ? patchlib_type_get_method_by_param_count(main, "get_MouseWorld", 0) : nullptr;
+        if (!method)
+            return 0;
+        const auto getter = reinterpret_cast<vector2 (*)(void *)>(patchlib_method_get_pointer(method));
+        if (!getter)
+            return 0;
+        const auto position = getter(method);
+        std::memcpy(data, &position, sizeof(position));
+        return 1;
+    }
     case 43: {
         // PE 的三个联网 AI 槽内联存放在 Projectile.ai。
         if (!handle || !data || !patchlib_field_get_pointer || !patchlib_field_get_size)
