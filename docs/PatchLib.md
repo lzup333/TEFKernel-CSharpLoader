@@ -21,6 +21,8 @@ public override void Load()
 
 前置钩子用 `HookPrefix(method, instance => ...)`。无返回值回调会继续执行原方法。对于 `void` 方法，也可以传入返回 `bool` 的回调，返回 `false` 跳过原方法。
 
+需要读参数时可传入 `Patch.HookHandler`。回调中用 `args.Get<int>(index)` 读取标量，用 `args.GetObject(index)` 读取对象参数。返回 `Continue` 继续执行，`SkipVoid` 跳过 `void` 方法，`ReturnTrue` 或 `ReturnFalse` 替换 `bool` 方法的结果。
+
 同名方法的参数数量相同时，可以按参数类型查找：
 
 ```csharp
@@ -32,6 +34,8 @@ if (abs != 0)
 ```
 
 ## 对象与集合
+
+`GetVector2` 和 `SetVector2` 可读写游戏的 XNA `Vector2` 字段，C# 侧使用 `System.Numerics.Vector2`。
 
 `GetObject` 读取引用字段，`InvokeObject` 调用返回对象的方法。传入游戏对象参数时，用 `Patch.Scalar.FromObject(handle)`。用 `ReadString` 读取游戏字符串。需要跨回调保留对象时，用 `KeepAlive` 并在游戏线程释放。要修改对象内容，可调用游戏对象自己的方法。
 

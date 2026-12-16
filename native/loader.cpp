@@ -129,6 +129,7 @@ struct content_entry {
     std::string group, drop_item_name;
     std::vector<int> merge_with, adj_tiles, coordinate_heights;
     std::vector<unsigned char> png;
+    int vanilla_texture_id = -1;
     struct recipe {
         int stack, station;
         std::vector<int> materials;
@@ -177,10 +178,48 @@ template <typename Handle> content_entry *find_content(Handle *handle) {
     return nullptr;
 }
 
+patch_handle_t vanilla_projectile_texture(int id) {
+    const auto assets_type = patchlib_type_get_type("Terraria.GameContent", "TextureAssets");
+    const auto field = assets_type ? patchlib_type_get_field(assets_type, "Projectile") : nullptr;
+    patch_handle_t assets = nullptr, asset = nullptr;
+    if (field)
+        patchlib_field_get_value(field, nullptr, &assets);
+    if (!assets || static_cast<size_t>(id) >= patchlib_array_length(assets) ||
+        !patchlib_array_at(assets, id, &asset) || !asset)
+        return nullptr;
+
+    // 原版贴图可能尚未加载。让游戏按自身的加载方式完成请求。
+    const auto main_type = patchlib_type_get_type("Terraria", "Main");
+    const auto instance_field =
+        main_type ? patchlib_type_get_field(main_type, "instance") : nullptr;
+    const auto load = main_type
+                          ? patchlib_type_get_method_by_param_count(main_type, "LoadProjectile", 1)
+                          : nullptr;
+    patch_handle_t main = nullptr;
+    if (instance_field)
+        patchlib_field_get_value(instance_field, nullptr, &main);
+    void *arguments[] = {&id};
+    if (!main || !load || !patchlib_method_invoke_args(load, main, nullptr, arguments))
+        return nullptr;
+    return asset;
+}
+
 template <typename Handle> patch_handle_t content_texture(Handle *handle) {
     std::lock_guard lock(content_mutex);
     const auto *entry = find_content(handle);
-    if (!entry || entry->png.empty())
+    if (!entry)
+        return nullptr;
+    if constexpr (std::is_same_v<Handle, terraria_projectile_handle_t>) {
+        if (entry->vanilla_texture_id >= 0) {
+            const auto asset = vanilla_projectile_texture(entry->vanilla_texture_id);
+            if (!asset)
+                __android_log_print(ANDROID_LOG_WARN, "CSharpLoader",
+                                    "Vanilla projectile texture %d unavailable for %s",
+                                    entry->vanilla_texture_id, entry->name.c_str());
+            return asset;
+        }
+    }
+    if (entry->png.empty())
         return nullptr;
     return create_content_texture(entry->png.data(), static_cast<int>(entry->png.size()),
                                   std::is_same_v<Handle, terraria_buff_handle_t>);
@@ -317,6 +356,7 @@ struct content_options {
     int first, second, third;
     const char *group;
     const tile_options *tile;
+    int vanilla_texture_id;
 };
 
 #include "content_options.inc"
@@ -325,9 +365,21 @@ content_entry *register_content(const char *owner, const char *name,
                                 const content_options *options) {
     const auto &[display_name, description, png, png_size, kind, flags, extra, map_color, drop_item,
                  drop_stack, light_r, light_g, light_b, spawn_weight, first, second, third, group,
-                 tile] = *options;
+                 tile, vanilla_texture_id] = *options;
+    if (vanilla_texture_id >= 0 &&
+        (kind != 1 || !terraria_projectile_id_get_count ||
+         vanilla_texture_id >= terraria_projectile_id_get_count() || !patchlib_type_get_type ||
+         !patchlib_type_get_field || !patchlib_field_get_value || !patchlib_array_length ||
+         !patchlib_array_at || !patchlib_type_get_method_by_param_count ||
+         !patchlib_method_invoke_args)) {
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
+                            "Invalid vanilla projectile texture %d for %s", vanilla_texture_id,
+                            name);
+        return nullptr;
+    }
     try {
         content_entry entry{owner, name};
+        entry.vanilla_texture_id = vanilla_texture_id;
         entry.display_name = display_name && *display_name ? display_name : name;
         entry.description = description ? description : "";
         entry.group = group ? group : "";
@@ -508,8 +560,9 @@ content_entry *register_content(const char *owner, const char *name,
             h.category = static_cast<terraria_prefix_category_t>(extra);
             configure_prefix(h);
             if (!terraria_prefix_manager_unregister_prefix) {
-                __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
-                                    "ModPrefix requires a TEFKernel build with prefix handle removal");
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "CSharpLoader",
+                    "ModPrefix requires a TEFKernel build with prefix handle removal");
                 break;
             }
             if (!terraria_prefix_manager_get_prefix || !terraria_prefix_id_get_count)
@@ -589,23 +642,29 @@ void remove_content(const char *owner) {
     }
 }
 
-using patch_callback = int (*)(void *, void *, int);
+using patch_callback = int (*)(void *, void *, int, void **, const patch_method_signature_t *);
 std::atomic<patch_callback> managed_hook;
 std::map<void *, patch_hook_id_t> hooks;
 
-bool dispatch_prefix(void *instance, void **, const patch_method_signature_t *signature, void *) {
+bool dispatch_prefix(void *instance, void **args, const patch_method_signature_t *signature,
+                     void *result) {
     const auto callback = managed_hook.load();
     if (!signature || !callback)
         return false;
-    const bool skip = callback(signature->method, instance, 1) != 0;
-    // 只允许跳过 void 方法，避免把未初始化的结果交给游戏。
-    return skip && signature->return_type == PATCH_VOID;
+    const int decision = callback(signature->method, instance, 1, args, signature);
+    if (decision == 1)
+        return signature->return_type == PATCH_VOID;
+    if ((decision == 2 || decision == 3) && signature->return_type == PATCH_BOOL && result) {
+        *static_cast<bool *>(result) = decision == 3;
+        return true;
+    }
+    return false;
 }
 
 void dispatch_postfix(void *instance, void **, void *, const patch_method_signature_t *signature) {
     // 内核提供目标方法；C# 侧负责按 Mod 路由并隔离异常。
     if (const auto callback = managed_hook.load(); signature && callback)
-        callback(signature->method, instance, 0);
+        callback(signature->method, instance, 0, nullptr, signature);
 }
 
 // 只接受大小明确的标量。对象、结构体和引用参数不走这条桥。
@@ -910,6 +969,131 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
         return handle && patchlib_array_create && value >= 0
                    ? reinterpret_cast<intptr_t>(patchlib_array_create(value, handle))
                    : 0;
+    case 42: {
+        struct vector2 { float x, y; };
+        struct rectangle { int x, y, width, height; };
+        struct color { uint8_t r, g, b, a; };
+        struct draw_request { vector2 center; float rotation, scale, intensity; int frame, frames; };
+        if (!data || !patchlib_method_get_pointer || !terraria_asset_get_value ||
+            !terraria_texture2d_get_width || !terraria_texture2d_get_height)
+            return 0;
+        static const auto main = patchlib_type_get_type("Terraria", "Main");
+        static const auto draw = main ? patchlib_type_get_method_by_param_count(main, "EntitySpriteDraw", 9) : nullptr;
+        static const auto screen = main ? patchlib_type_get_method_by_param_count(main, "get_screenPosition", 0) : nullptr;
+        if (!draw || !screen || value < 0 || !patchlib_array_at || !patchlib_array_length)
+            return 0;
+        using draw_t = void (*)(void *, vector2, rectangle, color, float, vector2, float, int, float, void *);
+        using screen_t = vector2 (*)(void *);
+        const auto draw_sprite = reinterpret_cast<draw_t>(patchlib_method_get_pointer(draw));
+        const auto screen_position = reinterpret_cast<screen_t>(patchlib_method_get_pointer(screen));
+        const auto &request = *static_cast<const draw_request *>(data);
+        if (!draw_sprite || !screen_position || request.frames <= 0 ||
+            request.frame < 0 || request.frame >= request.frames)
+            return 0;
+        // 使用已加载的弹幕贴图，避免绘制中重新发起资源加载。
+        static const auto assets_type = patchlib_type_get_type("Terraria.GameContent", "TextureAssets");
+        static const auto projectile_field =
+            assets_type ? patchlib_type_get_field(assets_type, "Projectile") : nullptr;
+        patch_handle_t assets = nullptr, asset = nullptr;
+        if (projectile_field)
+            patchlib_field_get_value(projectile_field, nullptr, &assets);
+        if (!assets || static_cast<size_t>(value) >= patchlib_array_length(assets) ||
+            !patchlib_array_at(assets, value, &asset) || !asset)
+            return 0;
+        const auto texture = terraria_asset_get_value(asset);
+        if (!texture)
+            return 0;
+        const int width = terraria_texture2d_get_width(texture);
+        const int height = terraria_texture2d_get_height(texture) / request.frames;
+        if (width <= 0 || height <= 0)
+            return 0;
+        const auto camera = screen_position(screen);
+        const auto tint = static_cast<uint8_t>(255 * request.intensity);
+        // 预乘 Alpha 混合下，零 Alpha 保留背景，RGB 仍可叠加发光。
+        draw_sprite(texture, {request.center.x - camera.x, request.center.y - camera.y},
+                    {0, height * request.frame, width, height}, {tint, tint, tint, 0},
+                    request.rotation, {width * .5f, height * .5f}, request.scale, 0, 0, draw);
+        return 1;
+    }
+    case 41: {
+        // Android arm64 的 Vector2 按两个浮点数传递，Color 是四字节值。
+        struct vector2 { float x, y; };
+        struct color { uint8_t r, g, b, a; };
+        struct dust_request {
+            vector2 position;
+            int width, height, type;
+            vector2 velocity;
+            int alpha;
+            float scale;
+        };
+        if (!data || !patchlib_method_get_pointer)
+            return 0;
+        static const auto dust = patchlib_type_get_type("Terraria", "Dust");
+        static const auto method =
+            dust ? patchlib_type_get_method_by_param_count(dust, "NewDustDirect", 9) : nullptr;
+        if (!method)
+            return 0;
+        using spawn_t = void *(*)(vector2, int, int, int, float, float, int, color, float, void *);
+        const auto spawn = reinterpret_cast<spawn_t>(patchlib_method_get_pointer(method));
+        if (!spawn)
+            return 0;
+        const auto &request = *static_cast<const dust_request *>(data);
+        return reinterpret_cast<intptr_t>(spawn(
+            request.position, request.width, request.height, request.type,
+            request.velocity.x, request.velocity.y, request.alpha, {}, request.scale, method));
+    }
+    case 39:
+    case 40: {
+        // Vector2 是两个连续的 Single，只接受游戏声明的该类型。
+        struct vector_access {
+            void *instance;
+            void *value;
+        };
+        if (!handle || !data || !patchlib_field_get_type_handle || !patchlib_type_get_name ||
+            !patchlib_type_get_namespace || !patchlib_field_get_size || !patchlib_field_get_pointer)
+            return 0;
+        const auto type = patchlib_field_get_type_handle(handle);
+        if (!type || patchlib_field_get_size(handle) != 2 * sizeof(float))
+            return 0;
+        const char *name = patchlib_type_get_name(type);
+        const char *space = patchlib_type_get_namespace(type);
+        if (!name || !space || std::strcmp(name, "Vector2") ||
+            std::strcmp(space, "Microsoft.Xna.Framework"))
+            return 0;
+        const auto &access = *static_cast<const vector_access *>(data);
+        void *field = patchlib_field_get_pointer(handle, access.instance);
+        if (!field)
+            return 0;
+        if (operation == 39)
+            std::memcpy(access.value, field, 2 * sizeof(float));
+        else
+            std::memcpy(field, access.value, 2 * sizeof(float));
+        return 1;
+    }
+    case 38: {
+        struct hook_argument {
+            void **arguments;
+            void *output;
+            intptr_t type;
+        };
+        if (!handle || !data || value < 0 || !tefstd_vector_at || !tefstd_vector_size)
+            return 0;
+        const auto &signature = *static_cast<const patch_method_signature_t *>(handle);
+        const auto &request = *static_cast<const hook_argument *>(data);
+        if (!request.arguments ||
+            static_cast<size_t>(value) >= tefstd_vector_size(&signature.arg_types))
+            return 0;
+        const auto *actual =
+            static_cast<const patch_type_t *>(tefstd_vector_at(&signature.arg_types, value));
+        const void *argument = request.arguments[value];
+        if (!actual || *actual != request.type || !argument)
+            return 0;
+        const size_t size = *actual == PATCH_OBJECT ? sizeof(void *) : scalar_size(*actual);
+        if (!size)
+            return 0;
+        std::memcpy(request.output, argument, size);
+        return 1;
+    }
     case 37: {
         const auto *position = static_cast<const float *>(data);
         return handle && position && value > 0 && terraria_npc_manager_drop_item
@@ -1101,7 +1285,7 @@ ml_result_t unload(mod_manifest_t *mod) {
 }
 
 const ml_info_t *info() {
-    static const ml_info_t value{loader_id, 2, "0.2.0", 1, 0, nullptr};
+    static const ml_info_t value{loader_id, 3, "0.2.1", 1, 0, nullptr};
     return &value;
 }
 } // namespace

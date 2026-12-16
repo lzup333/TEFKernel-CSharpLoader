@@ -28,6 +28,9 @@ public abstract class Mod
     public void HookPrefix(nint method, Func<nint, bool> callback) =>
         Patch.AddPrefix(this, method, callback, canSkip: true);
 
+    public void HookPrefix(nint method, Patch.HookHandler callback) =>
+        Patch.AddPrefix(this, method, callback);
+
     public void HookPrefix(nint method, Action<nint> callback)
     {
         ArgumentNullException.ThrowIfNull(callback);

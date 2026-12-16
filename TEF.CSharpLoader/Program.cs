@@ -24,6 +24,7 @@ internal static unsafe class Program
         public int First, Second, Third;
         public byte* Group;
         public TileOptions* Tile;
+        public int VanillaTextureId;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -113,7 +114,10 @@ internal static unsafe class Program
                 ModNPC npc => ((int)npc.SpawnTime, (int)npc.SpawnDepth, (int)npc.SpawnBiomes),
                 _ => (0, 0, 0)
             };
-            byte[] png = ReadTexture(entry);
+            int? vanillaTexture = (entry as ModProjectile)?.VanillaTextureId;
+            if (vanillaTexture is < 0)
+                throw new ArgumentOutOfRangeException(nameof(ModProjectile.VanillaTextureId));
+            byte[] png = vanillaTexture.HasValue ? [] : ReadTexture(entry);
 
             fixed (byte* id = Utf8(entry.Mod.Name))
             fixed (byte* name = Utf8(entry.Name))
@@ -136,7 +140,8 @@ internal static unsafe class Program
                     LightRed = light.Red, LightGreen = light.Green, LightBlue = light.Blue,
                     SpawnWeight = entry is ModNPC npc ? npc.SpawnWeight : 0,
                     First = parameters.Item1, Second = parameters.Item2, Third = parameters.Item3,
-                    Group = group, Tile = tileOptions is null ? null : &tile
+                    Group = group, Tile = tileOptions is null ? null : &tile,
+                    VanillaTextureId = vanillaTexture ?? -1
                 };
                 nint registration = register(id, name, &options);
                 if (registration == 0)

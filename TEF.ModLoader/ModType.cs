@@ -38,6 +38,8 @@ public abstract class ModProjectile : ModType
 {
     public ProjectileDefaults Projectile { get; } = new();
     public int Frames { get; set; } = 1;
+    /// <summary>复用指定原版弹幕的贴图。帧数由当前弹幕的 Frames 指定。</summary>
+    public virtual int? VanillaTextureId => null;
     public bool AIAfterVanilla { get; set; } = true;
     public virtual void AI(nint projectile) { }
     public virtual void OnKill(nint projectile) { }

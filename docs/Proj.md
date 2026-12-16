@@ -29,4 +29,6 @@ public sealed class Spark : ModProjectile
 
 其他标量字段可用 `Projectile.SetField("字段名", 值)` 设置。
 
+覆写 `VanillaTextureId` 可直接复用原版弹幕贴图。例如 `public override int? VanillaTextureId => 586;` 使用 DryadsWardCircle。多帧贴图要在 `SetStaticDefaults()` 中设置 `Frames`，并在 AI 中更新弹幕的 `frame`。
+
 [返回代码目录](Coding.md)

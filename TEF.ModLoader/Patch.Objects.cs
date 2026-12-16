@@ -4,6 +4,69 @@ namespace Terraria.ModLoader;
 
 public static unsafe partial class Patch
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GlowRequest
+    {
+        public System.Numerics.Vector2 Center;
+        public float Rotation, Scale, Intensity;
+        public int Frame, Frames;
+    }
+
+    // 仅在游戏的弹幕绘制批次中调用，使用预乘 Alpha 叠加发光。
+    public static bool DrawProjectileGlow(int textureId, System.Numerics.Vector2 center,
+        int frame, int frames, float rotation, float scale, float intensity)
+    {
+        if (!float.IsFinite(intensity))
+            return false;
+        var request = new GlowRequest
+        {
+            Center = center, Rotation = rotation, Scale = scale,
+            Intensity = Math.Clamp(intensity, 0f, 1f), Frame = frame, Frames = frames
+        };
+        return Call(42, 0, (nint)(&request), textureId) != 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DustRequest
+    {
+        public System.Numerics.Vector2 Position;
+        public int Width, Height, Type;
+        public System.Numerics.Vector2 Velocity;
+        public int Alpha;
+        public float Scale;
+    }
+
+    public static nint SpawnDust(System.Numerics.Vector2 position, int width, int height, int type,
+        System.Numerics.Vector2 velocity, float scale = 1f, int alpha = 0)
+    {
+        var request = new DustRequest
+        {
+            Position = position,
+            Width = width,
+            Height = height,
+            Type = type,
+            Velocity = velocity,
+            Alpha = alpha,
+            Scale = scale
+        };
+        return Call(41, 0, (nint)(&request));
+    }
+
+    public static System.Numerics.Vector2 GetVector2(nint field, nint instance = 0) =>
+        AccessVector2(39, field, instance, default);
+
+    public static void SetVector2(nint field, nint instance, System.Numerics.Vector2 value) =>
+        AccessVector2(40, field, instance, value);
+
+    private static System.Numerics.Vector2 AccessVector2(
+        int operation, nint field, nint instance, System.Numerics.Vector2 value)
+    {
+        nint* data = stackalloc nint[] { instance, (nint)(&value) };
+        if (Call(operation, field, (nint)data) == 0)
+            throw new ArgumentException("字段必须是游戏的 Vector2", nameof(field));
+        return value;
+    }
+
     public static nint GetFieldType(nint field) => Call(17, field);
 
     public static nint MakeGenericType(nint definition, params nint[] typeArguments)
@@ -27,15 +90,17 @@ public static unsafe partial class Patch
         (nint)InvokeCore(method, instance, 13, arguments);
 
     /// <summary>分配游戏对象并调用无参构造函数。</summary>
-    public static ObjectReference CreateObject(nint type)
+    public static ObjectReference CreateObject(nint type) =>
+        CreateObject(type, FindMethod(type, ".ctor", 0));
+
+    public static ObjectReference CreateObject(nint type, nint constructor, params Scalar[] arguments)
     {
-        nint constructor = FindMethod(type, ".ctor", 0);
         if (constructor == 0)
-            throw new ArgumentException("找不到无参构造函数", nameof(type));
+            throw new ArgumentException("找不到构造函数", nameof(constructor));
         var reference = KeepAlive(Call(18, type));
         try
         {
-            InvokeVoid(constructor, reference.Handle);
+            InvokeVoid(constructor, reference.Handle, arguments);
             return reference;
         }
         catch

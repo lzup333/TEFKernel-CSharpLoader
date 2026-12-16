@@ -7,7 +7,8 @@ public static unsafe partial class Patch
 {
     internal static nint Bridge { get; set; }
     private static readonly object HookLock = new();
-    private sealed record Hook(Mod Owner, Action<nint>? Postfix, Func<nint, bool>? Prefix);
+    private sealed record Hook(Mod Owner, Action<nint>? Postfix, Func<nint, bool>? Prefix,
+                               HookHandler? WithArguments = null);
     private static readonly Dictionary<nint, List<Hook>> Hooks = [];
 
     internal static void AddPostfix(Mod owner, nint method, Action<nint> callback)
@@ -24,13 +25,19 @@ public static unsafe partial class Patch
         AddHook(method, new Hook(owner, null, callback));
     }
 
+    internal static void AddPrefix(Mod owner, nint method, HookHandler callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        AddHook(method, new Hook(owner, null, null, callback));
+    }
+
     private static void AddHook(nint method, Hook hook)
     {
         lock (HookLock)
         {
             if (!Hooks.TryGetValue(method, out var callbacks))
             {
-                if (Call(7, method, (nint)(delegate* unmanaged[Cdecl]<nint, nint, int, int>)&Dispatch) == 0)
+                if (Call(7, method, (nint)(delegate* unmanaged[Cdecl]<nint, nint, int, nint, nint, int>)&Dispatch) == 0)
                     throw new InvalidOperationException("无法安装 PatchLib 钩子");
                 Hooks.Add(method, callbacks = []);
             }
@@ -55,7 +62,7 @@ public static unsafe partial class Patch
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    private static int Dispatch(nint method, nint instance, int before)
+    private static int Dispatch(nint method, nint instance, int before, nint arguments, nint signature)
     {
         bool skip = false;
         try
@@ -72,7 +79,14 @@ public static unsafe partial class Patch
                 try
                 {
                     if (before != 0)
+                    {
+                        HookResult decision = hook.WithArguments is { } callback
+                            ? callback(new HookArguments(instance, arguments, signature))
+                            : HookResult.Continue;
+                        if (decision != HookResult.Continue)
+                            return (int)decision;
                         skip |= hook.Prefix?.Invoke(instance) == false;
+                    }
                     else
                         hook.Postfix?.Invoke(instance);
                 }
@@ -87,6 +101,36 @@ public static unsafe partial class Patch
             Console.Error.WriteLine(error);
         }
         return skip ? 1 : 0;
+    }
+
+    public enum HookResult { Continue, SkipVoid, ReturnFalse, ReturnTrue }
+
+    public delegate HookResult HookHandler(HookArguments arguments);
+
+    public readonly ref struct HookArguments
+    {
+        private readonly nint arguments;
+        private readonly nint signature;
+        public nint Instance { get; }
+
+        internal HookArguments(nint instance, nint arguments, nint signature)
+        {
+            Instance = instance;
+            this.arguments = arguments;
+            this.signature = signature;
+        }
+
+        private T Read<T>(int index, int type) where T : unmanaged
+        {
+            T value = default;
+            nint* request = stackalloc nint[] { arguments, (nint)(&value), type };
+            if (Call(38, signature, (nint)request, index) == 0)
+                throw new ArgumentException("钩子参数索引或类型不匹配", nameof(index));
+            return value;
+        }
+
+        public T Get<T>(int index) where T : unmanaged => Read<T>(index, Scalar.TypeOf<T>());
+        public nint GetObject(int index) => Read<nint>(index, 13);
     }
 
     private static nint Call(int operation, nint handle = 0, nint data = 0, int value = 0)

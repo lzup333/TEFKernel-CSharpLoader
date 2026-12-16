@@ -2,9 +2,9 @@
   "pkgId": "lzup333.csharploader",
   "name": "CSharpLoader",
   "author": "lzup",
-  "description": "Android arm64 C# 模组加载器",
-  "version": "0.2.0",
-  "versionCode": 2,
+  "description": "TEFKernel C#模组加载器\nGithub地址: https://github.com/lzup333/TEFKernel-CSharpLoader",
+  "version": "0.2.1",
+  "versionCode": 3,
   "dependence": [],
   "support": { "android": { "arm64": true, "arm": false } }
 }
