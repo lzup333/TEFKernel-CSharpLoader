@@ -969,6 +969,23 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
         return handle && patchlib_array_create && value >= 0
                    ? reinterpret_cast<intptr_t>(patchlib_array_create(value, handle))
                    : 0;
+    case 43: {
+        // PE 的三个联网 AI 槽内联存放在 Projectile.ai。
+        if (!handle || !data || !patchlib_field_get_pointer || !patchlib_field_get_size)
+            return 0;
+        static const auto projectile = patchlib_type_get_type("Terraria", "Projectile");
+        static const auto ai = projectile ? patchlib_type_get_field(projectile, "ai") : nullptr;
+        if (!ai || patchlib_field_get_size(ai) != 3 * sizeof(float))
+            return 0;
+        void *field = patchlib_field_get_pointer(ai, handle);
+        if (!field)
+            return 0;
+        if (value)
+            std::memcpy(field, data, 3 * sizeof(float));
+        else
+            std::memcpy(data, field, 3 * sizeof(float));
+        return 1;
+    }
     case 42: {
         struct vector2 { float x, y; };
         struct rectangle { int x, y, width, height; };

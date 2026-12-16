@@ -4,6 +4,20 @@ namespace Terraria.ModLoader;
 
 public static unsafe partial class Patch
 {
+    public static System.Numerics.Vector3 GetProjectileAI(nint projectile)
+    {
+        System.Numerics.Vector3 value = default;
+        if (Call(43, projectile, (nint)(&value)) == 0)
+            throw new InvalidOperationException("无法读取弹幕 AI 槽");
+        return value;
+    }
+
+    public static void SetProjectileAI(nint projectile, System.Numerics.Vector3 value)
+    {
+        if (Call(43, projectile, (nint)(&value), 1) == 0)
+            throw new InvalidOperationException("无法写入弹幕 AI 槽");
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct GlowRequest
     {
