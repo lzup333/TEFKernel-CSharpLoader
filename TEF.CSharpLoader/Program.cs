@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
 using Terraria.ModLoader;
 
@@ -168,7 +169,7 @@ internal static unsafe class Program
                 return registration;
             }
         };
-        ready((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, int>)&Load,
+        ready((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, nint, int>)&Load,
               (nint)(delegate* unmanaged[Cdecl]<nint, int>)&Unload,
               (nint)(delegate* unmanaged[Cdecl]<void>)&Stop,
               (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, ContentEvent*, int>)&OnContent);
@@ -206,12 +207,24 @@ internal static unsafe class Program
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static int Load(nint id, nint path, nint directory)
+    private static int Load(nint id, nint path, nint directory, nint manifest)
     {
         try
         {
-            Host.Load(Read(id), Read(path), Read(directory));
-            return 0;
+            string name = Read(id);
+            int versionCode = 0;
+            using var document = JsonDocument.Parse(Read(manifest));
+            if (document.RootElement.TryGetProperty("versionCode", out var version))
+            {
+                if (version.ValueKind != JsonValueKind.Number ||
+                    !version.TryGetInt32(out versionCode) || versionCode <= 0)
+                    throw new InvalidDataException("csharpmod.json 的 versionCode 必须为正整数");
+            }
+            else
+                Console.Error.WriteLine($"CSharpLoader: Mod {name} has no versionCode; using legacy version 0.");
+
+            Host.Load(name, Read(path), Read(directory));
+            return versionCode;
         }
         catch (Exception error)
         {

@@ -42,7 +42,7 @@
 namespace {
 constexpr char loader_id[] = "lzup333.csharploader";
 
-using load_fn = int (*)(const char *, const char *, const char *);
+using load_fn = int (*)(const char *, const char *, const char *, const char *);
 using unload_fn = int (*)(const char *);
 using stop_fn = void (*)();
 load_fn managed_load;
@@ -52,6 +52,8 @@ std::thread worker;
 std::mutex mutex;
 std::condition_variable changed;
 bool exited;
+std::mutex multiplayer_mutex;
+std::map<std::string, multiplayer_mod_info_t, std::less<>> multiplayer_infos;
 
 // 读取进程已映射的应用私有路径，兼容 Android 多用户和进程名后缀。
 std::filesystem::path app_files_directory() {
@@ -1365,13 +1367,53 @@ ml_result_t load(mod_manifest_t *mod) {
         return ML_ERROR_INVALID_PARAM;
     if (!managed_load)
         return ML_ERROR;
+    std::string manifest = "{}";
+    if (mod->path) {
+        // 入口清单位于 Manager 的工作目录，通过文件代理打开。
+        const int fd = openat(AT_FDCWD, mod->path, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0) {
+            __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Cannot open mod manifest %s: %s",
+                                mod->mod_id, strerror(errno));
+            return ML_ERROR;
+        }
+        manifest.clear();
+        char buffer[4096];
+        for (;;) {
+            const auto count = read(fd, buffer, sizeof(buffer));
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count == 0)
+                break;
+            if (count < 0 || manifest.size() + static_cast<size_t>(count) > 65536) {
+                close(fd);
+                __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Cannot read mod manifest %s",
+                                    mod->mod_id);
+                return ML_ERROR;
+            }
+            manifest.append(buffer, static_cast<size_t>(count));
+        }
+        close(fd);
+    }
     const auto path =
         (std::filesystem::path(mod->private_dir) / "lib" / (std::string(mod->mod_id) + ".dll"))
             .string();
-    if (managed_load(mod->mod_id, path.c_str(), mod->private_dir) == 0)
+    const int version_code = managed_load(mod->mod_id, path.c_str(), mod->private_dir, manifest.c_str());
+    if (version_code >= 0) {
+        std::lock_guard lock(multiplayer_mutex);
+        auto it = multiplayer_infos.try_emplace(mod->mod_id).first;
+        it->second = {it->first.c_str(), 1, version_code, nullptr};
         return ML_SUCCESS;
+    }
     remove_content(mod->mod_id);
     return ML_ERROR;
+}
+
+const multiplayer_mod_info_t *get_multiplayer_info(mod_manifest_t *mod) {
+    if (!mod || !mod->mod_id)
+        return nullptr;
+    std::lock_guard lock(multiplayer_mutex);
+    const auto it = multiplayer_infos.find(mod->mod_id);
+    return it == multiplayer_infos.end() ? nullptr : &it->second;
 }
 
 ml_result_t unload(mod_manifest_t *mod) {
@@ -1389,6 +1431,6 @@ const ml_info_t *info() {
 } // namespace
 
 API_EXPORT const ml_ops_t *API_CALL ml_create() {
-    static const ml_ops_t ops{load, unload, nullptr, nullptr, nullptr, init, cleanup, info};
+    static const ml_ops_t ops{load, unload, nullptr, nullptr, get_multiplayer_info, init, cleanup, info};
     return &ops;
 }
