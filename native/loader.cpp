@@ -19,7 +19,9 @@
 #include "texture.h"
 
 #include <android/log.h>
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -32,7 +34,6 @@
 #include <list>
 #include <map>
 #include <mutex>
-#include <sstream>
 #include <thread>
 #include <unistd.h>
 #include <variant>
@@ -80,44 +81,98 @@ std::filesystem::path app_files_directory() {
     return {};
 }
 
-bool stage_runtime(const tefpkg_t *package, const std::filesystem::path &target) {
-    namespace fs = std::filesystem;
-    // 打包工具保留前 12 个槽位。其后的首项是路径表，文件按路径表顺序排列。
-    // 直接从内核已打开的包提取，避免启动时通过跨应用文件代理读取运行时。
-    constexpr uint32_t manifest_index = 12;
-    uint8_t *data = nullptr;
-    uint32_t size = 0;
-    if (!package || !tefpkg_extract_entry_to_memory || !tefpkg_extract_entry_to_file ||
-        tefpkg_extract_entry_to_memory(package, manifest_index, &data, &size) != 0 || !data ||
-        !size) {
-        free(data);
-        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
-                            "Cannot read runtime table in package");
+bool copy_runtime_file(const std::filesystem::path &source, const std::filesystem::path &target,
+                       std::error_code &error) {
+    // 源文件可能由 Android 文件代理打开，使用普通读写，不依赖内核快速复制。
+    const int input = openat(AT_FDCWD, source.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    if (input < 0) {
+        error.assign(errno, std::generic_category());
+        __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Cannot open resource %s: %s",
+                            source.c_str(), error.message().c_str());
         return false;
     }
-    const std::string contents(reinterpret_cast<char *>(data), size);
-    free(data);
-    std::istringstream files(contents);
-    std::string name;
-    uint32_t index = manifest_index + 1;
-    while (std::getline(files, name)) {
-        const fs::path relative(name);
-        if (!name.starts_with("dotnet/") && !name.starts_with("managed/"))
-            return false;
-        for (const auto &part : relative)
-            if (part == "..")
-                return false;
-        std::error_code error;
-        const auto destination = target / relative;
-        fs::create_directories(destination.parent_path(), error);
-        if (error || tefpkg_extract_entry_to_file(package, index, destination.c_str()) != 0) {
-            __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Cannot stage entry %u: %s",
-                                index, destination.c_str());
-            return false;
-        }
-        ++index;
+    const int output = open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (output < 0) {
+        error.assign(errno, std::generic_category());
+        close(input);
+        return false;
     }
-    return files.eof() && index > manifest_index + 1;
+
+    char buffer[64 * 1024];
+    while (!error) {
+        const auto size = read(input, buffer, sizeof(buffer));
+        if (size < 0 && errno == EINTR)
+            continue;
+        if (size <= 0) {
+            if (size < 0)
+                error.assign(errno, std::generic_category());
+            break;
+        }
+        for (ssize_t offset = 0; offset < size;) {
+            const auto written = write(output, buffer + offset, size - offset);
+            if (written < 0 && errno == EINTR)
+                continue;
+            if (written <= 0) {
+                error.assign(written < 0 ? errno : EIO, std::generic_category());
+                break;
+            }
+            offset += written;
+        }
+    }
+    if (close(output) != 0 && !error)
+        error.assign(errno, std::generic_category());
+    close(input);
+    return !error;
+}
+
+bool stage_runtime(const std::filesystem::path &source, const std::filesystem::path &target) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    // 先完整复制，再替换旧目录，避免启动时混用不同版本的文件。
+    auto staging_name = target.string() + ".XXXXXX";
+    if (!mkdtemp(staging_name.data()))
+        return false;
+    const fs::path staging(staging_name);
+    // 对外部资源只按完整路径打开文件，由文件代理发回 fd。
+    const auto manifest = staging / "runtime-files.txt";
+    if (copy_runtime_file(source / manifest.filename(), manifest, error)) {
+        std::ifstream files(manifest);
+        std::string name;
+        while (!error && std::getline(files, name)) {
+            const fs::path relative(name);
+            if ((!name.starts_with("dotnet/") && !name.starts_with("managed/")) ||
+                relative.filename().empty() ||
+                std::any_of(relative.begin(), relative.end(),
+                            [](const auto &part) { return part == "." || part == ".."; })) {
+                error = std::make_error_code(std::errc::invalid_argument);
+                break;
+            }
+            const auto destination = staging / relative;
+            fs::create_directories(destination.parent_path(), error);
+            if (!error)
+                copy_runtime_file(source / relative, destination, error);
+        }
+        if (!error && (!files.eof() || files.bad()))
+            error = std::make_error_code(std::errc::io_error);
+    }
+    for (const auto *required : {"dotnet/host/fxr/11.0.1/libhostfxr.so",
+                                 "managed/TEF.CSharpLoader.dll",
+                                 "managed/TEF.CSharpLoader.runtimeconfig.json"}) {
+        if (!error && !fs::is_regular_file(staging / required, error))
+            error = std::make_error_code(std::errc::no_such_file_or_directory);
+    }
+    if (!error)
+        fs::remove_all(target, error);
+    if (!error)
+        fs::rename(staging, target, error);
+    if (!error)
+        return true;
+
+    __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader",
+                        "Cannot stage installed resources: %s", error.message().c_str());
+    std::error_code cleanup_error;
+    fs::remove_all(staging, cleanup_error);
+    return false;
 }
 
 using content_handle =
@@ -1202,7 +1257,7 @@ ml_result_t init(ml_entry_t *entry) {
     const auto root = files / "tef-csharploader";
     __android_log_print(ANDROID_LOG_INFO, "CSharpLoader", "Runtime staging directory: %s",
                         root.c_str());
-    if (!stage_runtime(entry->pkg_handle, root)) {
+    if (!stage_runtime(fs::path(entry->private_dir), root)) {
         __android_log_print(ANDROID_LOG_ERROR, "CSharpLoader", "Runtime staging failed: %s",
                             root.c_str());
         return ML_ERROR;

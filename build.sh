@@ -58,12 +58,16 @@ if [[ "$mode" != --package ]]; then
 fi
 
 stage="$(mktemp -d "$PWD/build/package.XXXXXX")"
-mkdir -p ./dist "$stage/loader"
+mkdir -p ./dist "$stage/loader/Resources"
 
 python3 tools/pack_loader.py \
     build/android-arm64/libloader.android.arm64.so \
-    build \
     "$stage/loader/csharploader.tefpkg"
+cp -R build/runtime-11.0.1/dotnet build/managed "$stage/loader/Resources/"
+(
+    cd "$stage/loader/Resources"
+    find dotnet managed -type f -print | LC_ALL=C sort > runtime-files.txt
+)
 cp Info.json Manifest.json "$stage/loader/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$stage/loader/"
 cp -R LICENSES "$stage/loader/"
