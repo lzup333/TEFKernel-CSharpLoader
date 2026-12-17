@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 #define TEF_API_IMPL 1
 #include "modloader/modloader_core.h"
 #include "patchlib/field.h"

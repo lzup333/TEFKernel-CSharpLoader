@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 namespace Terraria.ModLoader;
 
 public sealed class ProjectileDefaults : EntityDefaults

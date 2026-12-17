@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Proj · 弹幕
 
 继承 `ModProjectile`。`Frames` 指定纵向贴图帧数。常用字段有 `aiStyle`、`friendly`、`hostile`、`timeLeft`、`penetrate`、`tileCollide`、`ignoreWater` 和 `extraUpdates`。

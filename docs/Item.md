@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Item · 物品
 
 继承 `ModItem`，在 `SetDefaults()` 里配置 `Item`。常用字段包括 `damage`、`useStyle`、`useTime`、`useAnimation`、`knockBack`、`maxStack`、`value`、`shoot` 和 `buffType`。`DisplayName` 和 `Tooltip` 用于显示名称和说明。

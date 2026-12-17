@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 打包与安装
 
 在 Mod 项目目录运行 `dotnet build -c Release`，从 `bin/Release/net11.0/` 取出入口 DLL 和所需的托管依赖。

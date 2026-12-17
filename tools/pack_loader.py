@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 """用宿主平台的 TEFKernel 库生成 Android 加载器包。"""
 
 import ctypes

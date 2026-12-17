@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 void configure_tile(content_entry &entry, terraria_tile_handle_t &h, const tile_options &options,
                     int callbacks) {
     h.frame_important = (options.flags & 1) != 0;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 #include "texture.h"
 #include "terraria/asset.h"
 #include "terraria/texture2d.h"

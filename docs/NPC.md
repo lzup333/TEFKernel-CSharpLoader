@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # NPC · 生物
 
 继承 `ModNPC`。常用字段有 `lifeMax`、`damage`、`defense`、`knockBackResist`、`aiStyle`、`friendly`、`boss` 和 `noGravity`。`Frames` 指定纵向贴图帧数。

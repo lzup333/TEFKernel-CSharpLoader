@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 namespace Terraria.ModLoader;
 
 /// <summary>物品配方。材料和合成站使用游戏 ID。</summary>

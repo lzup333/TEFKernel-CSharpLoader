@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Buff · 状态效果
 
 继承 `ModBuff`。用 `DisplayName` 和 `Description` 定义名称和说明，覆写 `Update(nint player, int buffIndex)` 实现持续效果。

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 """组装 .NET 11.0.1 Android CoreCLR 和官方 bionic 宿主。"""
 
 import shutil

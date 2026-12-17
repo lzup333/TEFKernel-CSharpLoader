@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Mod 开发指南
 
 1. [安装环境](Setup.md) · 准备 .NET 11 SDK、测试设备与 Mod 项目。

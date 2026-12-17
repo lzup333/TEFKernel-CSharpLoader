@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 安装环境
 
 - 开发电脑安装 [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)，用 `dotnet --list-sdks` 确认已安装 11.x。

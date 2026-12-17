@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 namespace Terraria.ModLoader;
 
 public abstract class ModItem : ModType

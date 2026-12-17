@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Tile · 图格
 
 继承 `ModTile`。用 `Solid`、`SolidTop`、`MergeDirt` 和 `BlockLight` 定义图格行为，用 `MinPick` 设置最低镐力。

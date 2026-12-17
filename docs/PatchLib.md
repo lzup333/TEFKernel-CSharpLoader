@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # PatchLib · 游戏接口
 
 用 `Patch.FindType`、`FindNestedType`、`FindBaseType`、`FindField` 和 `FindMethod` 查找类型和成员，未找到时返回 `0`。
