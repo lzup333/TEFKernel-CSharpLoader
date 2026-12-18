@@ -31,6 +31,7 @@ public sealed class BlueStone : ModTile
 - `MineResist`、`DustType`、`HitSound` 控制挖掘阻力、粒子和声音。
 - `MergeWith` 和 `AdjTiles` 分别填图格合并目标与可替代的合成站 ID。
 - 家具可选 `ObjectStyle` 预设。自定义尺寸时设置 `Width`、`Height`、`Origin`，每行像素高可填入 `CoordinateHeights`。用 `Container` 和 `ContainerSlots` 配置容器，放置后可用 `GetContainerSlot`、`SetContainerSlot`、`ClearContainer` 操作槽位。
+- 箱子请使用 2×2。原版保存时只检查左上角起的 2×2 区域，缺少 Mod 时内核也会换成 2×2 的原版占位箱。
 - 覆写 `ModifyLight` 按坐标修改亮度。覆写 `GetItemDrop` 自定义掉落，返回 `null` 沿用默认掉落，返回 `(0, 0)` 取消掉落。
 
 [返回代码目录](Coding.md)
