@@ -4,6 +4,7 @@ namespace Terraria.ModLoader;
 
 public sealed class ItemDefaults : EntityDefaults
 {
+    public SoundStyle? UseSound { get; set; }
     public int useTime { get => Get<int>(); set => Set(value); }
     public int useAnimation { get => Get<int>(); set => Set(value); }
     public int reuseDelay { get => Get<int>(); set => Set(value); }

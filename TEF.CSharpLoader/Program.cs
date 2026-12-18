@@ -298,39 +298,39 @@ internal static unsafe class Program
                         apply(instance);
                     break;
                 case (ContentEventKind.UseItem, ModItem item):
-                    item.UseItem(instance, other);
+                    item.UseItem(new(instance), new(other));
                     break;
                 case (ContentEventKind.CanUseItem, ModItem item):
-                    return item.CanUseItem(instance, other, data->First != 0) ? 1 : 0;
+                    return item.CanUseItem(new(instance), new(other), data->First != 0) ? 1 : 0;
                 case (ContentEventKind.AI, ModProjectile projectile):
-                    projectile.AI(instance);
+                    projectile.AI(new(instance));
                     break;
                 case (ContentEventKind.AI, ModNPC npc):
-                    npc.AI(instance);
+                    npc.AI(new(instance));
                     break;
                 case (ContentEventKind.Kill, ModProjectile projectile):
-                    projectile.OnKill(instance);
+                    projectile.OnKill(new(instance));
                     break;
                 case (ContentEventKind.Kill, ModNPC npc):
-                    npc.OnKill(instance);
+                    npc.OnKill(new(instance));
                     break;
                 case (ContentEventKind.CanSpawn, ModNPC npc):
-                    return npc.CanSpawn(instance) ? 1 : 0;
+                    return npc.CanSpawn(new(instance)) ? 1 : 0;
                 case (ContentEventKind.HitNpc, ModProjectile projectile):
-                    projectile.OnHitNPC(instance, other, data->First, data->Second, data->Flags != 0);
+                    projectile.OnHitNPC(new(instance), new(other), data->First, data->Second, data->Flags != 0);
                     break;
                 case (ContentEventKind.HitPlayer, ModProjectile projectile):
-                    projectile.OnHitPlayer(instance, other, data->First, data->Second,
+                    projectile.OnHitPlayer(new(instance), new(other), data->First, data->Second,
                         (data->Flags & 2) != 0, (data->Flags & 1) != 0);
                     break;
                 case (ContentEventKind.TileCollide, ModProjectile projectile):
-                    projectile.OnTileCollide(instance, data->X, data->Y);
+                    projectile.OnTileCollide(new(instance), data->X, data->Y);
                     break;
                 case (ContentEventKind.BuffUpdate, ModBuff buff):
-                    buff.Update(instance, data->First);
+                    buff.Update(new(instance), data->First);
                     break;
                 case (ContentEventKind.BuffApply, ModBuff buff):
-                    buff.OnApply(instance, data->First, other);
+                    buff.OnApply(new(instance), data->First, other);
                     break;
                 case (ContentEventKind.RightClick, ModTile tile):
                     return tile.RightClick(data->First, data->Second, data->Flags) ? 1 : 0;
@@ -376,21 +376,21 @@ internal static unsafe class Program
 
         return entry switch
         {
-            ModItem => Flag(nameof(ModItem.UseItem), 16, typeof(nint), typeof(nint)) |
-                       Flag(nameof(ModItem.CanUseItem), 32, typeof(nint), typeof(nint), typeof(bool)),
-            ModProjectile projectile => Flag(nameof(ModProjectile.AI), 16, typeof(nint)) |
+            ModItem => Flag(nameof(ModItem.UseItem), 16, typeof(PlayerView), typeof(ItemView)) |
+                       Flag(nameof(ModItem.CanUseItem), 32, typeof(PlayerView), typeof(ItemView), typeof(bool)),
+            ModProjectile projectile => Flag(nameof(ModProjectile.AI), 16, typeof(ProjectileView)) |
                 (projectile.AIAfterVanilla ? 32 : 0) |
-                Flag(nameof(ModProjectile.OnKill), 64, typeof(nint)) |
-                Flag(nameof(ModProjectile.OnHitNPC), 128, typeof(nint), typeof(nint),
+                Flag(nameof(ModProjectile.OnKill), 64, typeof(ProjectileView)) |
+                Flag(nameof(ModProjectile.OnHitNPC), 128, typeof(ProjectileView), typeof(NpcView),
                      typeof(int), typeof(int), typeof(bool)) |
-                Flag(nameof(ModProjectile.OnHitPlayer), 256, typeof(nint), typeof(nint),
+                Flag(nameof(ModProjectile.OnHitPlayer), 256, typeof(ProjectileView), typeof(PlayerView),
                      typeof(int), typeof(int), typeof(bool), typeof(bool)) |
-                Flag(nameof(ModProjectile.OnTileCollide), 512, typeof(nint), typeof(float), typeof(float)),
-            ModNPC npc => Flag(nameof(ModNPC.AI), 16, typeof(nint)) |
-                (npc.AIAfterVanilla ? 32 : 0) | Flag(nameof(ModNPC.OnKill), 64, typeof(nint)) |
-                Flag(nameof(ModNPC.CanSpawn), 128, typeof(nint)) | (npc.AutoFacing ? 256 : 0),
-            ModBuff => Flag(nameof(ModBuff.Update), 16, typeof(nint), typeof(int)) |
-                Flag(nameof(ModBuff.OnApply), 32, typeof(nint), typeof(int), typeof(nint)),
+                Flag(nameof(ModProjectile.OnTileCollide), 512, typeof(ProjectileView), typeof(float), typeof(float)),
+            ModNPC npc => Flag(nameof(ModNPC.AI), 16, typeof(NpcView)) |
+                (npc.AIAfterVanilla ? 32 : 0) | Flag(nameof(ModNPC.OnKill), 64, typeof(NpcView)) |
+                Flag(nameof(ModNPC.CanSpawn), 128, typeof(PlayerView)) | (npc.AutoFacing ? 256 : 0),
+            ModBuff => Flag(nameof(ModBuff.Update), 16, typeof(PlayerView), typeof(int)) |
+                Flag(nameof(ModBuff.OnApply), 32, typeof(PlayerView), typeof(int), typeof(nint)),
             ModTile tile => Flag(nameof(ModTile.RightClick), 16, typeof(int), typeof(int), typeof(int)) |
                 (tile.LightColor.HasValue ? 32 : 0) |
                 Flag(nameof(ModTile.ModifyLight), 64, typeof(int), typeof(int),

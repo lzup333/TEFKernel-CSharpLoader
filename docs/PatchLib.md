@@ -25,6 +25,8 @@ public override void Load()
 
 需要读参数时可传入 `Patch.HookHandler`。回调中用 `args.Get<int>(index)` 读取标量，用 `args.GetObject(index)` 读取对象参数。返回 `Continue` 继续执行，`SkipVoid` 跳过 `void` 方法，`ReturnTrue` 或 `ReturnFalse` 替换 `bool` 方法的结果。
 
+**C# 和原生前置钩子的布尔约定相反。** C# 的 `HookPrefix` 布尔回调返回 `false` 时跳过原方法，返回 `true` 时允许继续。原生 `patchlib_install_prepost_hook` 的 prefix 返回 `true` 时跳过，返回 `false` 时继续。CSharpLoader 会转换这两种约定。对于 `HookHandler`，`ReturnTrue` 和 `ReturnFalse` 都会跳过原方法，枚举名里的真假是交给游戏调用方的返回值。
+
 同名方法的参数数量相同时，可以按参数类型查找：
 
 ```csharp

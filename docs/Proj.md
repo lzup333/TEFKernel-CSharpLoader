@@ -21,13 +21,13 @@ public sealed class Spark : ModProjectile
 }
 ```
 
-覆写 `AI(nint projectile)` 可在原版 AI 之后追加逻辑。要接管 AI，在 `SetDefaults()` 中将 `AIAfterVanilla` 设为 `false`。
+覆写 `AI(ProjectileView projectile)` 可在原版 AI 之后追加逻辑。要接管 AI，在 `SetDefaults()` 中将 `AIAfterVanilla` 设为 `false`。
 
 - `OnKill` 在弹幕消失时触发。
 - `OnHitNPC`、`OnHitPlayer` 提供目标、伤害、方向和暴击状态。`OnHitPlayer` 还提供 `pvp`。
 - `OnTileCollide` 提供碰撞前的横向和纵向速度。
 
-回调中的句柄可交给 [PatchLib](PatchLib.md)。
+必要时可将视图的 `Handle` 交给 [PatchLib](PatchLib.md)。
 
 其他标量字段可用 `Projectile.SetField("字段名", 值)` 设置。
 

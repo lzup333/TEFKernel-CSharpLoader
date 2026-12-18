@@ -17,6 +17,10 @@ public sealed class ExampleMod : Mod { }
 - [PatchLib · 游戏接口](PatchLib.md)
 - [Tile · 图格](Tile.md)
 - [Prefix · 词缀](Prefix.md)
+- [ModSystem · 世界事件](Systems.md)
+- [GlobalItem / GlobalProjectile · 全局事件](Globals.md)
+- [实体视图 · 读写游戏实例](EntityViews.md)
+- [音效 · 原版与自带 WAV](Audio.md)
 
 用 `SetStaticDefaults()` 配置图格、Buff、帧数等注册属性，用 `SetDefaults()` 写 `Item`、`Projectile` 或 `NPC` 的默认字段。贴图默认读取 `Resources/<类名>.png`，可覆写 `Texture`。不同游戏语言共用显示文本。
 

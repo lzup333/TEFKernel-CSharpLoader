@@ -43,12 +43,12 @@ public abstract class ModProjectile : ModType
     /// <summary>复用指定原版弹幕的贴图。帧数由当前弹幕的 Frames 指定。</summary>
     public virtual int? VanillaTextureId => null;
     public bool AIAfterVanilla { get; set; } = true;
-    public virtual void AI(nint projectile) { }
-    public virtual void OnKill(nint projectile) { }
-    public virtual void OnHitNPC(nint projectile, nint npc, int damage, int direction, bool critical) { }
-    public virtual void OnHitPlayer(nint projectile, nint player, int damage, int direction,
+    public virtual void AI(ProjectileView projectile) { }
+    public virtual void OnKill(ProjectileView projectile) { }
+    public virtual void OnHitNPC(ProjectileView projectile, NpcView npc, int damage, int direction, bool critical) { }
+    public virtual void OnHitPlayer(ProjectileView projectile, PlayerView player, int damage, int direction,
                                     bool pvp, bool critical) { }
-    public virtual void OnTileCollide(nint projectile, float oldVelocityX, float oldVelocityY) { }
+    public virtual void OnTileCollide(ProjectileView projectile, float oldVelocityX, float oldVelocityY) { }
 }
 
 public abstract class ModNPC : ModType
@@ -61,9 +61,9 @@ public abstract class ModNPC : ModType
     public NPCSpawnTime SpawnTime { get; set; }
     public NPCSpawnDepth SpawnDepth { get; set; }
     public NPCSpawnBiome SpawnBiomes { get; set; }
-    public virtual void AI(nint npc) { }
-    public virtual void OnKill(nint npc) { }
-    public virtual bool CanSpawn(nint player) => true;
+    public virtual void AI(NpcView npc) { }
+    public virtual void OnKill(NpcView npc) { }
+    public virtual bool CanSpawn(PlayerView player) => true;
 
     public int Spawn(float x, float y) => Patch.SpawnNpc(Registration, x, y);
     public int DropItem(int item, float x, float y, int stack = 1) =>
@@ -81,8 +81,8 @@ public abstract class ModBuff : ModType
     public string Group { get; set; } = "";
     public int Priority { get; set; }
     public virtual string Description => "";
-    public virtual void Update(nint player, int buffIndex) { }
-    public virtual void OnApply(nint player, int time, nint source) { }
+    public virtual void Update(PlayerView player, int buffIndex) { }
+    public virtual void OnApply(PlayerView player, int time, nint source) { }
 
     public int Apply(nint player, int time, nint source = 0) =>
         Patch.BuffOperation(10, Registration, player, time, source);

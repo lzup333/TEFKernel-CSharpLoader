@@ -10,6 +10,7 @@ namespace TEF.CSharpLoader;
 public sealed class ModHost : IDisposable
 {
     private readonly Dictionary<string, LoadedMod> mods = new(StringComparer.Ordinal);
+    private readonly WorldEvents worldEvents = new();
     internal Func<ModType, nint>? RegisterContent { get; set; }
 
     public void Load(string name, string assemblyPath, string privateDirectory)
@@ -58,10 +59,14 @@ public sealed class ModHost : IDisposable
                 entry.Registration = (RegisterContent ?? throw new InvalidOperationException(
                     "内容接口尚未连接"))(entry);
             }
+            worldEvents.Add(mod, types);
+            GlobalEvents.Add(mod, types);
             mods.Add(name, new LoadedMod(context, mod));
         }
         catch
         {
+            if (mod is not null)
+                worldEvents.Remove(mod);
             try { mod?.Unload(); }
             finally
             {
@@ -76,6 +81,7 @@ public sealed class ModHost : IDisposable
     public bool Unload(string name)
     {
         if (!mods.Remove(name, out LoadedMod? entry)) return false;
+        worldEvents.Remove(entry.Instance);
         try { entry.Instance.Unload(); }
         finally
         {
@@ -93,6 +99,7 @@ public sealed class ModHost : IDisposable
             try { Unload(name); }
             catch (Exception ex) { errors.Add(ex); }
         }
+        worldEvents.Dispose();
         if (errors.Count != 0) throw new AggregateException(errors);
     }
 

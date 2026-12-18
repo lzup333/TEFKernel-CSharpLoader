@@ -6,6 +6,36 @@ namespace Terraria.ModLoader;
 
 public static unsafe partial class Patch
 {
+    internal static bool BindCustomSound(nint style, nint audio) => Call(54, style, audio) != 0;
+    internal static bool ApplySoundReference(nint field, nint instance, nint sound)
+    {
+        nint* data = stackalloc nint[] { instance, sound };
+        return Call(51, field, (nint)data) != 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PcmRequest
+    {
+        public byte* Samples;
+        public int Bytes, Rate, Channels;
+    }
+
+    internal static nint RegisterPcm(byte[] samples, int rate, int channels)
+    {
+        fixed (byte* pcm = samples)
+        {
+            var request = new PcmRequest { Samples = pcm, Bytes = samples.Length, Rate = rate, Channels = channels };
+            return Call(52, data: (nint)(&request));
+        }
+    }
+
+    internal static int PlayPcm(nint sound, System.Numerics.Vector2? position, float volume, float pitch)
+    {
+        if (!float.IsFinite(volume) || volume < 0 || volume > 1 || !float.IsFinite(pitch) || pitch <= 0)
+            throw new ArgumentOutOfRangeException(nameof(volume), "需要有效的音量与播放速率");
+        float* data = stackalloc float[] { volume, pitch, position?.X ?? 0, position?.Y ?? 0 };
+        return (int)Call(53, sound, (nint)data, position.HasValue ? 1 : 0);
+    }
     /// <summary>取得游戏方法的原生入口。调用方须匹配平台 ABI 和隐藏参数。</summary>
     public static nint GetMethodPointer(nint method) => Call(49, method);
 

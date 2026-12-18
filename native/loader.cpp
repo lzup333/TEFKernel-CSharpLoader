@@ -8,6 +8,7 @@
 #include "patchlib/struct/string.h"
 #include "terraria/asset.h"
 #include "terraria/content/buff_manager.h"
+#include "terraria/content/audio_manager.h"
 #include "terraria/content/item_manager.h"
 #include "terraria/content/npc_manager.h"
 #include "terraria/content/prefix_manager.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -52,6 +54,38 @@ std::thread worker;
 std::mutex mutex;
 std::condition_variable changed;
 bool exited;
+std::mutex custom_sound_mutex;
+struct custom_sound_binding {
+    terraria_audio_t *audio;
+    patch_handle_t root;
+};
+std::map<patch_handle_t, custom_sound_binding> custom_sound_styles;
+patch_hook_id_t custom_sound_hook = PATCH_HOOK_INVALID_ID;
+
+bool play_custom_sound(patch_handle_t, void **args, const patch_method_signature_t *, void *result) {
+    if (!args || !args[0] || !result)
+        return false;
+    const auto style = *static_cast<patch_handle_t *>(args[0]);
+    terraria_audio_t *audio;
+    {
+        std::lock_guard lock(custom_sound_mutex);
+        const auto it = custom_sound_styles.find(style);
+        if (it == custom_sound_styles.end())
+            return false;
+        audio = it->second.audio;
+    }
+    const int x = *static_cast<int *>(args[1]);
+    const int y = *static_cast<int *>(args[2]);
+    const float pitch = *static_cast<float *>(args[3]);
+    const float volume = *static_cast<float *>(args[4]);
+    if (x == -1 && y == -1)
+        terraria_audio_manager_play(audio, volume, std::exp2(pitch));
+    else
+        terraria_audio_manager_play_at(audio, volume, std::exp2(pitch), x, y);
+    // 自带音效由内核播放，没有对应的 XNA SoundEffectInstance。
+    *static_cast<void **>(result) = nullptr;
+    return true;
+}
 std::mutex multiplayer_mutex;
 std::map<std::string, multiplayer_mod_info_t, std::less<>> multiplayer_infos;
 
@@ -701,7 +735,7 @@ void remove_content(const char *owner) {
     }
 }
 
-using patch_callback = int (*)(void *, void *, int, void **, const patch_method_signature_t *);
+using patch_callback = int (*)(void *, void *, int, void **, const patch_method_signature_t *, void *);
 std::atomic<patch_callback> managed_hook;
 std::map<void *, patch_hook_id_t> hooks;
 
@@ -710,7 +744,11 @@ bool dispatch_prefix(void *instance, void **args, const patch_method_signature_t
     const auto callback = managed_hook.load();
     if (!signature || !callback)
         return false;
-    const int decision = callback(signature->method, instance, 1, args, signature);
+    const int decision = callback(signature->method, instance, 1, args, signature, result);
+    if (decision == 4 && signature->return_type == PATCH_INT32 && result) {
+        *static_cast<int *>(result) = 1000;
+        return true;
+    }
     if (decision == 1)
         return signature->return_type == PATCH_VOID;
     if ((decision == 2 || decision == 3) && signature->return_type == PATCH_BOOL && result) {
@@ -720,10 +758,10 @@ bool dispatch_prefix(void *instance, void **args, const patch_method_signature_t
     return false;
 }
 
-void dispatch_postfix(void *instance, void **, void *, const patch_method_signature_t *signature) {
+void dispatch_postfix(void *instance, void **args, void *result, const patch_method_signature_t *signature) {
     // 内核提供目标方法；C# 侧负责按 Mod 路由并隔离异常。
     if (const auto callback = managed_hook.load(); signature && callback)
-        callback(signature->method, instance, 0, nullptr, signature);
+        callback(signature->method, instance, 0, args, signature, result);
 }
 
 // 只接受大小明确的标量。对象、结构体和引用参数不走这条桥。
@@ -1170,6 +1208,119 @@ intptr_t patch(int operation, void *handle, void *data, int value) {
             std::memcpy(field, access.value, 2 * sizeof(float));
         return 1;
     }
+    case 51: {
+        if (!handle || !data || !patchlib_field_get_type || !patchlib_field_get_pointer ||
+            !patchlib_field_get_size || patchlib_field_get_type(handle) != PATCH_OBJECT ||
+            patchlib_field_get_size(handle) != sizeof(void *))
+            return 0;
+        auto **access = static_cast<void **>(data);
+        if (!access[0])
+            return 0;
+        void *field = patchlib_field_get_pointer(handle, access[0]);
+        if (!field)
+            return 0;
+        // 这里只写入由原版静态 SoundID 字段持有的引用。
+        std::memcpy(field, &access[1], sizeof(void *));
+        return 1;
+    }
+    case 52: {
+        struct audio_request { const void *pcm; int bytes, rate, channels; };
+        struct sound_source {
+            std::vector<unsigned char> pcm;
+            terraria_audio_t audio{};
+        };
+        // 内核停止播放是异步的，音频缓冲区保留到进程退出。
+        static auto &sources = *new std::list<sound_source>();
+        static std::mutex audio_mutex;
+        if (!data || !terraria_audio_manager_register)
+            return 0;
+        const auto &request = *static_cast<const audio_request *>(data);
+        if (!request.pcm || request.rate <= 0 || request.channels < 1 || request.channels > 2 ||
+            request.bytes <= 0 || request.bytes % (2 * request.channels))
+            return 0;
+        const auto *pcm = static_cast<const unsigned char *>(request.pcm);
+        std::lock_guard lock(audio_mutex);
+        for (auto &source : sources)
+            if (source.audio.sample_rate == request.rate && source.audio.channels == request.channels &&
+                source.pcm.size() == static_cast<size_t>(request.bytes) &&
+                std::memcmp(source.pcm.data(), pcm, source.pcm.size()) == 0)
+                return reinterpret_cast<intptr_t>(&source.audio);
+        auto &source = sources.emplace_back();
+        source.pcm.assign(pcm, pcm + request.bytes);
+        source.audio = {nullptr, request.rate, request.channels, 2, source.pcm.data(),
+                        static_cast<unsigned long long>(request.bytes / (2 * request.channels)), false, 1.f};
+        if (terraria_audio_manager_register(&source.audio))
+            return reinterpret_cast<intptr_t>(&source.audio);
+        sources.pop_back();
+        return 0;
+    }
+    case 54: {
+        if (!handle || !data || !patchlib_install_prepost_hook || !patchlib_object_root ||
+            !terraria_audio_manager_play || !terraria_audio_manager_play_at)
+            return 0;
+        std::lock_guard lock(custom_sound_mutex);
+        auto *audio = static_cast<terraria_audio_t *>(data);
+        if (custom_sound_styles.contains(handle))
+            return 1;
+        if (custom_sound_hook == PATCH_HOOK_INVALID_ID) {
+            const auto engine = patchlib_type_get_type("Terraria.Audio", "SoundEngine");
+            const auto play = engine ? patchlib_type_get_method_by_param_count(engine, "PlaySound", 5) : nullptr;
+            if (!play)
+                return 0;
+            custom_sound_hook = patchlib_install_prepost_hook(play, play_custom_sound, nullptr);
+            if (custom_sound_hook == PATCH_HOOK_INVALID_ID)
+                return 0;
+        }
+        const auto root = patchlib_object_root(handle);
+        if (!root)
+            return 0;
+        custom_sound_styles.emplace(handle, custom_sound_binding{audio, root});
+        return 1;
+    }
+    case 53: {
+        struct play_request { float volume, pitch, x, y; };
+        if (!handle || !data)
+            return -1;
+        auto *audio = static_cast<terraria_audio_t *>(handle);
+        const auto &request = *static_cast<const play_request *>(data);
+        if (value)
+            return terraria_audio_manager_play_at
+                ? terraria_audio_manager_play_at(audio, request.volume, request.pitch, request.x, request.y) : -1;
+        return terraria_audio_manager_play
+            ? terraria_audio_manager_play(audio, request.volume, request.pitch) : -1;
+    }
+    case 55: {
+        if (!handle || !data)
+            return 0;
+        const auto &signature = *static_cast<const patch_method_signature_t *>(handle);
+        auto **request = static_cast<void **>(data);
+        if (signature.return_type != PATCH_INT32 ||
+            tefstd_vector_size(&signature.arg_types) != 13 || !request[0] || !request[1])
+            return 0;
+        auto **arguments = static_cast<void **>(request[0]);
+        constexpr patch_type_t types[] = {PATCH_FLOAT, PATCH_FLOAT, PATCH_FLOAT, PATCH_FLOAT,
+                                          PATCH_INT32, PATCH_INT32, PATCH_FLOAT};
+        for (int i = 0; i < 7; ++i) {
+            const auto *type = static_cast<const patch_type_t *>(tefstd_vector_at(&signature.arg_types, i + 1));
+            if (!type || *type != types[i] || !arguments[i + 1])
+                return 0;
+        }
+        auto *values = static_cast<unsigned char *>(request[1]);
+        for (int i = 0; i < 7; ++i)
+            std::memcpy(arguments[i + 1], values + i * 4, 4);
+        return 1;
+    }
+    case 50: {
+        if (!handle || !data)
+            return 0;
+        const auto &signature = *static_cast<const patch_method_signature_t *>(handle);
+        auto **request = static_cast<void **>(data);
+        const size_t size = value == PATCH_OBJECT ? sizeof(void *) : scalar_size(value);
+        if (!size || signature.return_type != value || !request[0] || !request[1])
+            return 0;
+        std::memcpy(request[1], request[0], size);
+        return 1;
+    }
     case 38: {
         struct hook_argument {
             void **arguments;
@@ -1338,6 +1489,19 @@ ml_result_t init(ml_entry_t *entry) {
 }
 
 ml_result_t cleanup(ml_entry_t *) {
+    if (custom_sound_hook != PATCH_HOOK_INVALID_ID && patchlib_uninstall_hook) {
+        if (patchlib_uninstall_hook(custom_sound_hook)) {
+            std::lock_guard lock(custom_sound_mutex);
+            custom_sound_hook = PATCH_HOOK_INVALID_ID;
+            for (const auto &[style, binding] : custom_sound_styles) {
+                if (terraria_audio_manager_stop_all)
+                    terraria_audio_manager_stop_all(binding.audio);
+                if (patchlib_object_unroot)
+                    patchlib_object_unroot(binding.root);
+            }
+            custom_sound_styles.clear();
+        }
+    }
     managed_hook = nullptr;
     if (language_registered) {
         terraria_language_manager_unregister_callback(content_language);

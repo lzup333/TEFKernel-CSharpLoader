@@ -4,6 +4,8 @@ namespace Terraria.ModLoader;
 
 public sealed class NPCDefaults : EntityDefaults
 {
+    public SoundStyle? HitSound { get; set; }
+    public SoundStyle? DeathSound { get; set; }
     public int lifeMax { get => Get<int>(); set => Set(value); }
     public int defense { get => Get<int>(); set => Set(value); }
     public int aiStyle { get => Get<int>(); set => Set(value); }

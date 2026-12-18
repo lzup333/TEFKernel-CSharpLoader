@@ -2,7 +2,7 @@
 
 # Buff · 状态效果
 
-继承 `ModBuff`。用 `DisplayName` 和 `Description` 定义名称和说明，覆写 `Update(nint player, int buffIndex)` 实现持续效果。
+继承 `ModBuff`。用 `DisplayName` 和 `Description` 定义名称和说明，覆写 `Update(PlayerView player, int buffIndex)` 实现持续效果。
 
 ```csharp
 using Terraria.ModLoader;
@@ -25,6 +25,6 @@ public sealed class FocusBuff : ModBuff
 
 - `Apply(player, 300)` 给玩家施加 300 游戏刻的 Buff，失败时返回 `-1`。
 - `GetTime(player)` 查询剩余游戏刻，没有该 Buff 时返回 `0`。
-- `Remove(player)` 移除 Buff。覆写 `OnApply(nint player, int time, nint source)` 可以响应施加事件，`source` 可能为 `0`。
+- `Remove(player)` 移除 Buff。覆写 `OnApply(PlayerView player, int time, nint source)` 可以响应施加事件，`source` 可能为 `0`。
 
 [返回代码目录](Coding.md)

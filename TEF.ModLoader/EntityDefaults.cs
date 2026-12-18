@@ -59,10 +59,19 @@ public abstract class EntityDefaults
             bindings.Add((field, entry.Value.Write));
         }
 
+        Action<nint>? useSound = this is ItemDefaults { UseSound: { } use }
+            ? SoundEngine.Bind(type, "UseSound", use) : null;
+        Action<nint>? hitSound = this is NPCDefaults { HitSound: { } hit }
+            ? SoundEngine.Bind(type, "HitSound", hit) : null;
+        Action<nint>? deathSound = this is NPCDefaults { DeathSound: { } death }
+            ? SoundEngine.Bind(type, "DeathSound", death) : null;
         return entity =>
         {
             foreach (var binding in bindings)
                 binding.Write(binding.Field, entity);
+            useSound?.Invoke(entity);
+            hitSound?.Invoke(entity);
+            deathSound?.Invoke(entity);
         };
     }
 
