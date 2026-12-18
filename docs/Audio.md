@@ -17,6 +17,8 @@ NPC.DeathSound = new SoundStyle("NPCDeath1");
 
 自定义时机也可以主动播放原版音效，例如在弹幕命中时调用 `SoundEngine.PlaySound(2, position, style: 8)`。这里的 `position` 是世界像素坐标。
 
+修改现有物品的音效时，可以用 PatchLib 的 `Patch.ApplySoundReference` 写入 `UseSound`。传入从原版 `SoundID` 读取的音效引用，或传入 `0` 清空。临时替换时，用 `Patch.KeepAlive` 保留旧引用，恢复后再释放。
+
 ## 播放 Mod 自带音效
 
 把音效放在包内的 `Resources/Sounds/Chime.wav`。支持单声道或立体声 16 位 PCM WAV，单个文件最多 16 MiB。

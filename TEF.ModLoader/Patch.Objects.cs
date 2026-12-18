@@ -7,7 +7,8 @@ namespace Terraria.ModLoader;
 public static unsafe partial class Patch
 {
     internal static bool BindCustomSound(nint style, nint audio) => Call(54, style, audio) != 0;
-    internal static bool ApplySoundReference(nint field, nint instance, nint sound)
+    /// <summary>设置游戏对象的音效字段。传入原版音效引用或 0。</summary>
+    public static bool ApplySoundReference(nint field, nint instance, nint sound)
     {
         nint* data = stackalloc nint[] { instance, sound };
         return Call(51, field, (nint)data) != 0;
