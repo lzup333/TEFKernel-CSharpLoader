@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "TEFKernel",
+  "classifications": [
+    "TEFKernel",
+    "Mod",
+    "C#"
+  ],
+  "identity": "TEFKernel.CSharpLoader.Mod",
+  "name": "TEFKernel C# Mod",
+  "description": "TEFKernel CSharpLoader 模组项目",
+  "shortName": "tefmod",
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "sourceName": "TemplateMod",
+  "preferNameDirectory": true,
+  "symbols": {
+    "pkgId": {
+      "type": "parameter",
+      "datatype": "text",
+      "defaultValue": "example.TemplateMod",
+      "replaces": "example.TemplateMod",
+      "description": "Mod 唯一标识，同时作为入口 DLL 名；默认 example.<项目名>，建议改成带你自己前缀的名字"
+    }
+  }
+}

@@ -1,0 +1,82 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <!-- 从 Info.json 读取 pkgId / version / versionCode：改 Info.json 即可，不再手改 csproj -->
+    <_ModInfo>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/Info.json'))</_ModInfo>
+    <PkgId>$([System.Text.RegularExpressions.Regex]::Match($(_ModInfo), '"pkgId"\s*:\s*"([^"]+)"').Groups[1].Value)</PkgId>
+    <ModVersion>$([System.Text.RegularExpressions.Regex]::Match($(_ModInfo), '"version"\s*:\s*"([^"]+)"').Groups[1].Value)</ModVersion>
+    <ModVersionCode>$([System.Text.RegularExpressions.Regex]::Match($(_ModInfo), '"versionCode"\s*:\s*(\d+)').Groups[1].Value)</ModVersionCode>
+    <AssemblyName>$(PkgId)</AssemblyName>
+
+    <!-- TEF.ModLoader.dll：默认取 sdk/ 下的副本，或通过环境变量 TEF_MODLOADER_DLL 指定 -->
+    <TefModLoaderDll Condition="'$(TefModLoaderDll)' == '' and '$(TEF_MODLOADER_DLL)' != ''">$(TEF_MODLOADER_DLL)</TefModLoaderDll>
+    <TefModLoaderDll Condition="'$(TefModLoaderDll)' == ''">sdk/TEF.ModLoader.dll</TefModLoaderDll>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="TEF.ModLoader">
+      <HintPath>$(TefModLoaderDll)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- 跨平台打包任务：不依赖 bash / python，dotnet build 或 Rider 里点 Build 就能出 zip -->
+  <UsingTask TaskName="ZipModDirectory" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <SourceDir ParameterType="System.String" Required="true" />
+      <ZipPath ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        if (File.Exists(ZipPath)) File.Delete(ZipPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(ZipPath));
+        ZipFile.CreateFromDirectory(SourceDir, ZipPath, CompressionLevel.Optimal, false);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="PackMod" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'$(PkgId)' == ''" Text="无法从 Info.json 读取 pkgId（字段名需为 pkgId，值为字符串）" />
+    <Error Condition="'$(ModVersion)' == ''" Text="无法从 Info.json 读取 version" />
+    <Error Condition="'$(ModVersionCode)' == ''" Text="无法从 Info.json 读取 versionCode（正整数）" />
+
+    <PropertyGroup>
+      <_ModStage>$(MSBuildProjectDirectory)/build/mod-package</_ModStage>
+      <_ModZip>$(MSBuildProjectDirectory)/dist/$(PkgId)-$(ModVersion).zip</_ModZip>
+    </PropertyGroup>
+
+    <RemoveDir Directories="$(_ModStage)" />
+    <MakeDir Directories="$(_ModStage)/Resources/lib;$(MSBuildProjectDirectory)/dist" />
+
+    <WriteLinesToFile File="$(_ModStage)/csharpmod.json" Overwrite="true"
+                      Lines="{&quot;entry&quot;: &quot;$(PkgId).dll&quot;, &quot;versionCode&quot;: $(ModVersionCode)}" />
+
+    <ItemGroup>
+      <_ModRootFiles Include="$(MSBuildProjectDirectory)/Info.json;$(MSBuildProjectDirectory)/Manifest.json" />
+      <_ModRootFiles Include="$(MSBuildProjectDirectory)/LICENSE" Condition="Exists('$(MSBuildProjectDirectory)/LICENSE')" />
+      <_ModRootFiles Include="$(MSBuildProjectDirectory)/icon.png" Condition="Exists('$(MSBuildProjectDirectory)/icon.png')" />
+      <_ModResourceFiles Include="$(MSBuildProjectDirectory)/Resources/**/*" />
+      <!-- 入口 DLL 和额外托管依赖；TEF.ModLoader.dll 由加载器提供，不打进包里 -->
+      <_ModAssemblyFiles Include="$(TargetDir)*.dll" Exclude="$(TargetDir)TEF.ModLoader.dll" />
+    </ItemGroup>
+
+    <Copy SourceFiles="@(_ModRootFiles)" DestinationFolder="$(_ModStage)" />
+    <Copy SourceFiles="@(_ModResourceFiles)"
+          DestinationFiles="@(_ModResourceFiles->'$(_ModStage)/Resources/%(RecursiveDir)%(Filename)%(Extension)')"
+          Condition="'@(_ModResourceFiles)' != ''" />
+    <Copy SourceFiles="@(_ModAssemblyFiles)"
+          DestinationFiles="@(_ModAssemblyFiles->'$(_ModStage)/Resources/lib/%(Filename)%(Extension)')"
+          Condition="'@(_ModAssemblyFiles)' != ''" />
+    <Error Condition="!Exists('$(_ModStage)/Resources/lib/$(PkgId).dll')"
+           Text="未生成入口 DLL：$(PkgId).dll（检查 Info.json 的 pkgId 与 csproj 的 AssemblyName）" />
+
+    <ZipModDirectory SourceDir="$(_ModStage)" ZipPath="$(_ModZip)" />
+    <Message Importance="high" Text="已打包: $(_ModZip)" />
+  </Target>
+</Project>

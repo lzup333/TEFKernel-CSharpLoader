@@ -1,0 +1,15 @@
+{
+  "pkgId": "example.TemplateMod",
+  "name": "TemplateMod",
+  "author": "Mod Author",
+  "description": "由 TEFKernel C# Mod 模板生成的模组。",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "dependence": [],
+  "support": {
+    "android": {
+      "arm64": true,
+      "arm": false
+    }
+  }
+}

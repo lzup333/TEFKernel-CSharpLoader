@@ -29,6 +29,10 @@ cmake -S . -B build/android-arm64 \
     -DCMAKE_BUILD_TYPE=Release
 cmake --build build/android-arm64 --parallel
 dotnet publish TEF.CSharpLoader -c Release -o build/managed
+# 模板自带一份 SDK，构建后同步过去，避免新项目引用的 API 过期
+if [ -d templates/tefmod/sdk ]; then
+    cp build/managed/TEF.ModLoader.dll templates/tefmod/sdk/TEF.ModLoader.dll
+fi
 
 if [[ "$mode" == --runtime || "$mode" == --package ]]; then
     host_archive="build/dotnet-runtime-11.0.1-linux-bionic-arm64.tar.gz"

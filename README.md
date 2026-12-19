@@ -28,6 +28,18 @@ public sealed class ExampleItem : ModItem
 
 开发指南见 [编写 Mod](docs/Modding.md)。
 
+## 新建 Mod 项目
+
+在 Rider 里直接新建，或用 `dotnet new` 生成（无需手改模板名）：
+
+```bash
+dotnet new install ./templates/tefmod
+dotnet new tefmod -n WoodCharm -o WoodCharm --pkgId yourname.woodcharm
+cd WoodCharm && dotnet build -c Release   # 自动在 dist/ 生成可安装 zip
+```
+
+详见 [docs/Setup.md](docs/Setup.md)。
+
 ## 构建
 
 ```bash
